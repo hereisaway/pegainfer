@@ -51,6 +51,7 @@ fn paged_blocks_match_contiguous_mapping() -> Result<()> {
             kv_blocks: 8,
             chunk_size: 512,
             prefill_budget: 128,
+            prefix_cache: false,
         },
     )?;
     let prompt: Vec<u32> = (0..1500).map(|i| ((i % 50) + 10) as u32).collect();

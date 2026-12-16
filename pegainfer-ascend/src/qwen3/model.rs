@@ -38,6 +38,8 @@ pub struct ModelOptions {
     pub chunk_size: usize,
     /// Max prefill rows admitted in a step that also carries decode rows.
     pub prefill_budget: usize,
+    /// Reuse cached full-block prompt prefixes across requests.
+    pub prefix_cache: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TokenInput {
@@ -643,6 +645,17 @@ impl Model {
         ensure!(slot < self.options.slots, "slot out of range");
         self.device.synchronize()?;
         self.lengths[slot] = 0;
+        Ok(())
+    }
+    /// Start a slot's next KV append at `position` (used after a prefix-cache
+    /// hit so only the uncached suffix is prefilled).
+    pub fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
+        ensure!(slot < self.options.slots, "slot out of range");
+        ensure!(
+            position < self.options.max_context,
+            "slot position out of range"
+        );
+        self.lengths[slot] = position;
         Ok(())
     }
     /// KV geometry: `(block_size, max_blocks_per_request, total_blocks)`.

@@ -24,6 +24,7 @@ fn print_topk_logits() -> Result<()> {
             kv_blocks: 1,
             chunk_size: 8,
             prefill_budget: 128,
+            prefix_cache: false,
         },
     )?;
     let input = tokens

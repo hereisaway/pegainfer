@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::VecDeque;
 
 use anyhow::Result;
@@ -26,6 +27,7 @@ pub(super) trait Executor: Send {
     fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>>;
     fn kv_geometry(&self) -> (usize, usize, usize);
     fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()>;
+    fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()>;
 }
 
 impl Executor for Model {
@@ -50,6 +52,9 @@ impl Executor for Model {
     fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()> {
         Self::set_slot_blocks(self, slot, blocks)
     }
+    fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
+        Self::set_slot_position(self, slot, position)
+    }
 }
 struct Active {
     id: RequestId,
@@ -59,6 +64,32 @@ struct Active {
     generated: usize,
     last: u32,
     blocks: Vec<i32>,
+    /// Per-block cache key: `Some(hash)` iff the block is resident in the
+    /// prefix cache (matcher-owned or registered after being fully prefilled).
+    hashes: Vec<Option<u128>>,
+    /// Chain hash of each full prompt block (valid for `0..prompt_block_hashes.len()`).
+    prompt_block_hashes: Vec<u128>,
+    matched_blocks: usize,
+}
+struct PrefixEntry {
+    id: i32,
+    refs: usize,
+    tick: u64,
+}
+
+/// Deterministic 128-bit chained hash of one full block of prompt tokens.
+fn block_hash(parent: u128, tokens: &[u32]) -> u128 {
+    let mut h = parent ^ 0x9e3779b97f4a7c1500000100000001b3u128;
+    for &t in tokens {
+        h ^= t as u128;
+        h = h.wrapping_mul(0x00000100000001b3);
+        h ^= h >> 29;
+    }
+    let mut x = h;
+    x ^= x >> 32;
+    x = x.wrapping_mul(0x9e3779b97f4a7c15);
+    x ^= x >> 32;
+    x
 }
 pub(super) struct AscendScheduler<M = Model> {
     model: M,
@@ -69,11 +100,15 @@ pub(super) struct AscendScheduler<M = Model> {
     block_size: usize,
     blocks_per_slot: usize,
     total_blocks: usize,
+    prefix_enabled: bool,
+    prefix_entries: HashMap<u128, PrefixEntry>,
+    tick: u64,
 }
 impl<M: Executor> AscendScheduler<M> {
     pub(super) fn new(model: M) -> Self {
         let slots = model.options().slots;
         let (block_size, blocks_per_slot, block_num) = model.kv_geometry();
+        let prefix_enabled = model.options().prefix_cache;
         Self {
             model,
             waiting: VecDeque::new(),
@@ -83,6 +118,54 @@ impl<M: Executor> AscendScheduler<M> {
             block_size,
             blocks_per_slot,
             total_blocks: block_num,
+            prefix_enabled,
+            prefix_entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+    /// Evict unreferenced cached prefix blocks (LRU) until `need` free blocks exist.
+    fn evict_for(&mut self, need: usize) {
+        while self.free_blocks.len() < need {
+            let victim = self
+                .prefix_entries
+                .iter()
+                .filter(|(_, e)| e.refs == 0)
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(h, _)| *h);
+            match victim {
+                Some(h) => {
+                    if let Some(e) = self.prefix_entries.remove(&h) {
+                        self.free_blocks.push(e.id as usize);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    /// Release every block of a finished/aborted request. Registered blocks
+    /// keep their physical page cached at refcount 0; ephemeral blocks return
+    /// straight to the free list.
+    fn release_blocks(
+        entries: &mut HashMap<u128, PrefixEntry>,
+        free_blocks: &mut Vec<usize>,
+        tick: &mut u64,
+        a: &Active,
+    ) {
+        for (i, &b) in a.blocks.iter().enumerate() {
+            match a.hashes.get(i).copied().flatten() {
+                Some(h) => {
+                    if let Some(e) = entries.get_mut(&h) {
+                        if e.id == b {
+                            e.refs = e.refs.saturating_sub(1);
+                            if e.refs == 0 {
+                                *tick += 1;
+                                e.tick = *tick;
+                            }
+                        }
+                    }
+                }
+                None => free_blocks.push(b as usize),
+            }
         }
     }
     fn unsupported(&self, r: &Request) -> Option<String> {
@@ -129,8 +212,12 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 ledger.retire(a.id);
                 self.model.reset_slot(a.slot)?;
                 self.free.push(a.slot);
-                self.free_blocks
-                    .extend(a.blocks.iter().map(|&b| b as usize));
+                Self::release_blocks(
+                    &mut self.prefix_entries,
+                    &mut self.free_blocks,
+                    &mut self.tick,
+                    &a,
+                );
             } else {
                 keep.push(a);
             }
@@ -159,9 +246,8 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 );
                 continue;
             }
-            let need = r
-                .prompt_tokens
-                .len()
+            let prompt_len = r.prompt_tokens.len();
+            let need = prompt_len
                 .saturating_add(r.max_tokens)
                 .div_ceil(self.block_size);
             ensure!(
@@ -169,28 +255,82 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 "request needs {need} KV blocks (max {})",
                 self.blocks_per_slot
             );
-            if self.free.is_empty() || self.free_blocks.len() < need {
+            if self.free.is_empty() {
+                waiting.push_back(q);
+                continue;
+            }
+            // Prefix cache: chain-hash full prompt blocks and match the longest
+            // cached prefix, never covering the whole prompt (the last prompt
+            // token must still run to produce the first logits).
+            let mut prompt_block_hashes = Vec::new();
+            if self.prefix_enabled {
+                let mut parent = 0u128;
+                for chunk in r.prompt_tokens.chunks(self.block_size) {
+                    if chunk.len() < self.block_size {
+                        break;
+                    }
+                    let h = block_hash(parent, chunk);
+                    prompt_block_hashes.push(h);
+                    parent = h;
+                }
+            }
+            let mut matched_blocks_ids: Vec<i32> = Vec::new();
+            let mut matched_hashes: Vec<u128> = Vec::new();
+            for (i, &h) in prompt_block_hashes.iter().enumerate() {
+                if (i + 1) * self.block_size >= prompt_len {
+                    break;
+                }
+                match self.prefix_entries.get(&h) {
+                    Some(e) => {
+                        matched_blocks_ids.push(e.id);
+                        matched_hashes.push(h);
+                    }
+                    None => break,
+                }
+            }
+            let matched_blocks = matched_blocks_ids.len();
+            let matched_tokens = matched_blocks * self.block_size;
+            let private_need = need - matched_blocks;
+            self.evict_for(private_need);
+            if self.free_blocks.len() < private_need {
                 waiting.push_back(q);
                 continue;
             }
             let slot = self.free.pop().expect("checked free slot");
-            let blocks: Vec<i32> = (0..need)
-                .map(|_| self.free_blocks.pop().expect("checked free blocks") as i32)
-                .collect();
-            if let Err(err) = self.model.set_slot_blocks(slot, &blocks) {
+            let mut blocks = matched_blocks_ids;
+            let mut hashes: Vec<Option<u128>> = matched_hashes.iter().map(|&h| Some(h)).collect();
+            for _ in 0..private_need {
+                let b = self.free_blocks.pop().expect("checked free blocks") as i32;
+                blocks.push(b);
+                hashes.push(None);
+            }
+            let mut allocate_err = self.model.set_slot_blocks(slot, &blocks).err();
+            if allocate_err.is_none() {
+                allocate_err = self.model.set_slot_position(slot, matched_tokens).err();
+            }
+            if let Some(err) = allocate_err {
                 self.free.push(slot);
-                self.free_blocks.extend(blocks.iter().map(|&b| b as usize));
+                self.free_blocks
+                    .extend(blocks[matched_blocks..].iter().map(|&b| b as usize));
                 return Err(err);
+            }
+            for &h in &matched_hashes {
+                if let Some(e) = self.prefix_entries.get_mut(&h) {
+                    e.refs += 1;
+                }
             }
             ledger.admit(q.id);
             self.active.push(Active {
                 id: q.id,
                 request: q.request,
                 slot,
-                cursor: 0,
+                cursor: matched_tokens,
                 generated: 0,
                 last: 0,
                 blocks,
+                hashes,
+                prompt_block_hashes,
+                matched_blocks,
             });
         }
         self.waiting = waiting;
@@ -259,6 +399,37 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             outputs.clone()
         };
         let tokens = self.model.forward(&input, &scoring)?;
+        // Register full prompt blocks whose KV has now been written into the
+        // prefix cache (refcount starts at 1: this request owns the block).
+        if self.prefix_enabled {
+            let bs = self.block_size;
+            for idx in 0..self.active.len() {
+                let a = &mut self.active[idx];
+                let done = a.cursor.min(a.request.prompt_tokens.len()) / bs;
+                let limit = done.min(a.prompt_block_hashes.len());
+                for i in a.matched_blocks..limit {
+                    if a.hashes[i].is_some() {
+                        continue;
+                    }
+                    let h = a.prompt_block_hashes[i];
+                    if self.prefix_entries.contains_key(&h) {
+                        continue;
+                    }
+                    if let Some(&bid) = a.blocks.get(i) {
+                        self.tick += 1;
+                        self.prefix_entries.insert(
+                            h,
+                            PrefixEntry {
+                                id: bid,
+                                refs: 1,
+                                tick: self.tick,
+                            },
+                        );
+                        a.hashes[i] = Some(h);
+                    }
+                }
+            }
+        }
         let mut finished = vec![false; self.active.len()];
         for (token, idx) in tokens.into_iter().zip(owners) {
             let a = &mut self.active[idx];
@@ -287,8 +458,12 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             if finished[idx] {
                 self.model.reset_slot(a.slot)?;
                 self.free.push(a.slot);
-                self.free_blocks
-                    .extend(a.blocks.iter().map(|&b| b as usize));
+                Self::release_blocks(
+                    &mut self.prefix_entries,
+                    &mut self.free_blocks,
+                    &mut self.tick,
+                    &a,
+                );
             } else {
                 keep.push(a);
             }
@@ -319,6 +494,7 @@ mod tests {
         batches: Vec<Vec<(usize, usize)>>,
         resets: Vec<usize>,
         block_assignments: Vec<(usize, Vec<i32>)>,
+        positions: Vec<(usize, usize)>,
         abort_during_forward: Option<Arc<RequestControl>>,
         fail: bool,
     }
@@ -353,6 +529,15 @@ mod tests {
                 .unwrap()
                 .block_assignments
                 .push((slot, blocks.to_vec()));
+            Ok(())
+        }
+        fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
+            self.observed
+                .lock()
+                .unwrap()
+                .positions
+                .push((slot, position));
+            self.lengths[slot] = position;
             Ok(())
         }
         fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
@@ -410,6 +595,7 @@ mod tests {
                     chunk_size,
                     prefill_budget: 128,
                     max_context,
+                    prefix_cache: false,
                     device: 0,
                 },
                 observed: state.clone(),
@@ -556,6 +742,7 @@ mod tests {
                 chunk_size: 16,
                 prefill_budget: 4,
                 max_context: 64,
+                prefix_cache: false,
                 device: 0,
             },
             observed: state.clone(),
@@ -605,6 +792,7 @@ mod tests {
                 chunk_size: 16,
                 prefill_budget: 4,
                 max_context: 64,
+                prefix_cache: false,
                 device: 0,
             },
             observed: state.clone(),
@@ -638,6 +826,7 @@ mod tests {
                 chunk_size: 64,
                 prefill_budget: 64,
                 max_context: 2048,
+                prefix_cache: false,
                 device: 0,
             },
             observed: state.clone(),
@@ -678,5 +867,63 @@ mod tests {
         let second: std::collections::HashSet<i32> =
             state.block_assignments[1].1.iter().copied().collect();
         assert!(first.is_disjoint(&second));
+    }
+
+    #[test]
+    fn prefix_cache_skips_matched_full_blocks() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 1,
+                kv_blocks: 2,
+                chunk_size: 64,
+                prefill_budget: 64,
+                max_context: 2048,
+                prefix_cache: true,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 1],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        // Two identical 1200-token prompts on one slot: the second one must hit
+        // the cached 1024-token block registered by the first.
+        handle.submit(request(1200, 1));
+        handle.submit(request(1200, 1));
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut finished = 0;
+        while finished < 2 {
+            for update in receive(&mut steps).updates {
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.positions[0], (0, 0));
+        assert_eq!(state.positions[1], (0, 1024));
+        assert_eq!(state.block_assignments.len(), 2);
+        assert_eq!(state.block_assignments[0].1.len(), 2);
+        assert_eq!(state.block_assignments[1].1.len(), 2);
+        assert_eq!(
+            state.block_assignments[0].1[0],
+            state.block_assignments[1].1[0]
+        );
+        // First request's rows are positions 0..1200; every row after that is
+        // the second request's suffix (>= 1024), so no cached token was re-prefilled.
+        let mut seen = 0usize;
+        for b in &state.batches {
+            if seen >= 1200 {
+                assert!(
+                    b.iter().all(|&(_, p)| p >= 1024),
+                    "second request re-prefilled cached rows: {b:?}"
+                );
+            }
+            seen += b.len();
+        }
+        assert!(seen > 1200, "second request suffix was prefilled");
     }
 }

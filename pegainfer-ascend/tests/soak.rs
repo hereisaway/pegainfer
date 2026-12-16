@@ -43,6 +43,7 @@ fn decode_steps_keep_host_memory_flat() -> Result<()> {
             kv_blocks: 1,
             chunk_size: 32,
             prefill_budget: 128,
+            prefix_cache: false,
         },
     )?;
     let warmup = 64.min(steps);

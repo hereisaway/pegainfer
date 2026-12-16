@@ -84,6 +84,7 @@ impl ModelLine for AscendQwen3Line {
             kv_blocks,
             chunk_size: args.ascend_chunk_size,
             prefill_budget: args.ascend_prefill_budget,
+            prefix_cache: !ctx.shared.no_prefix_cache,
         };
         let model = Model::load(&ctx.shared.model_path, o)?;
         if ctx.shared.cuda_graph {
@@ -92,13 +93,13 @@ impl ModelLine for AscendQwen3Line {
             );
         }
         log::info!(
-            "Ascend profile: BF16, TP1, eager, greedy, fixed KV slots; prefix reuse disabled"
+            "Ascend profile: BF16, TP1, eager, greedy, paged KV blocks; prefix cache {}",
+            if o.prefix_cache {
+                "enabled"
+            } else {
+                "disabled"
+            }
         );
-        if ctx.shared.no_prefix_cache {
-            log::info!(
-                "--no-prefix-cache is redundant for this backend: prefix caching is always disabled"
-            );
-        }
         let scheduler = spawn_scheduler("qwen3-ascend", AscendScheduler::new(model));
         Ok(Engine {
             schedulers: vec![scheduler],
