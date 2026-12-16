@@ -236,10 +236,10 @@ impl Model {
             "invalid Qwen3 numerical config"
         );
         ensure!(
-            (1..=16).contains(&options.slots)
+            (1..=64).contains(&options.slots)
                 && (1..=2048).contains(&options.chunk_size)
                 && (1..=2048).contains(&options.prefill_budget),
-            "slots must be 1..16, chunk size and prefill budget 1..2048"
+            "slots must be 1..64, chunk size and prefill budget 1..2048"
         );
         ensure!(
             (1..=8192).contains(&options.max_context)
