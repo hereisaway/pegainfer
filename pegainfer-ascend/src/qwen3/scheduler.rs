@@ -331,6 +331,9 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 }
             }
             ledger.admit(q.id);
+            if matched_tokens > 0 {
+                ledger.set_cached_tokens(q.id, matched_tokens);
+            }
             let skipped = vec![false; blocks.len()];
             self.active.push(Active {
                 id: q.id,
@@ -932,8 +935,12 @@ mod tests {
         handle.submit(request(1200, 1));
         let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
         let mut finished = 0;
+        let mut cached_counts = Vec::new();
         while finished < 2 {
             for update in receive(&mut steps).updates {
+                if let Some(n) = update.cached_tokens {
+                    cached_counts.push(n);
+                }
                 if update.terminal.is_some() {
                     finished += 1;
                 }
@@ -941,9 +948,11 @@ mod tests {
         }
         drop(handle);
         join.join().unwrap();
+        assert_eq!(cached_counts, vec![1024]);
         let state = state.lock().unwrap();
         assert_eq!(state.positions[0], (0, 0));
         assert_eq!(state.positions[1], (0, 1024));
+        assert_eq!(state.block_assignments.len(), 2);
         assert_eq!(state.block_assignments.len(), 2);
         assert_eq!(state.block_assignments[0].1.len(), 2);
         assert_eq!(state.block_assignments[1].1.len(), 2);
