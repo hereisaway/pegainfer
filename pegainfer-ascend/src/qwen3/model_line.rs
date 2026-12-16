@@ -25,8 +25,11 @@ struct AscendArgs {
     #[arg(long, default_value_t = 4)]
     ascend_slots: usize,
     /// Maximum rows per eager prefill/decode step.
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = 512)]
     ascend_chunk_size: usize,
+    /// Maximum prefill rows in a step that also carries decode rows.
+    #[arg(long, default_value_t = 128)]
+    ascend_prefill_budget: usize,
 }
 impl ModelLine for AscendQwen3Line {
     fn name(&self) -> &'static str {
@@ -72,6 +75,7 @@ impl ModelLine for AscendQwen3Line {
             max_context: args.ascend_max_context,
             slots: args.ascend_slots,
             chunk_size: args.ascend_chunk_size,
+            prefill_budget: args.ascend_prefill_budget,
         };
         let model = Model::load(&ctx.shared.model_path, o)?;
         if ctx.shared.cuda_graph {

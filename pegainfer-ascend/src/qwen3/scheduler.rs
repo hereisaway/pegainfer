@@ -157,11 +157,8 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
         if self.active.is_empty() {
             return Ok(());
         }
-        let cap = self
-            .model
-            .options()
-            .chunk_size
-            .max(self.model.options().slots);
+        let opts = self.model.options();
+        let cap = opts.chunk_size.max(opts.slots);
         let mut input = Vec::new();
         let mut outputs = Vec::new();
         let mut owners = Vec::new();
@@ -178,12 +175,21 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 });
             }
         }
+        // Decode-aware prefill budget: a mixed step (decode rows present) caps
+        // prefill at `prefill_budget` so decodes are not stalled by a wide
+        // prefill step; a pure-prefill step may use the full `chunk_size`.
+        let prefill_cap = if input.is_empty() {
+            opts.chunk_size
+        } else {
+            opts.prefill_budget.min(opts.chunk_size)
+        };
+        let mut prefill_left = cap.saturating_sub(input.len()).min(prefill_cap);
         let prefills = self
             .active
             .iter()
             .filter(|a| a.cursor < a.request.prompt_tokens.len())
             .count();
-        let share = (cap - input.len()).checked_div(prefills).unwrap_or(0);
+        let share = prefill_left.checked_div(prefills).unwrap_or(0);
         for (idx, a) in self.active.iter_mut().enumerate() {
             if a.cursor == a.request.prompt_tokens.len() {
                 continue;
@@ -191,7 +197,8 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             let take = share
                 .max(1)
                 .min(a.request.prompt_tokens.len() - a.cursor)
-                .min(cap - input.len());
+                .min(prefill_left);
+            prefill_left -= take;
             for pos in a.cursor..a.cursor + take {
                 input.push(TokenInput {
                     token: a.request.prompt_tokens[pos],
@@ -343,6 +350,7 @@ mod tests {
                 options: ModelOptions {
                     slots,
                     chunk_size,
+                    prefill_budget: 128,
                     max_context,
                     device: 0,
                 },
@@ -478,5 +486,85 @@ mod tests {
         }
         drop(handle);
         join.join().unwrap();
+    }
+
+    #[test]
+    fn mixed_step_caps_prefill_at_prefill_budget() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 2,
+                chunk_size: 16,
+                prefill_budget: 4,
+                max_context: 64,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 2],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        handle.submit(request(8, 2));
+        handle.submit(request(20, 1));
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut finished = 0;
+        while finished < 2 {
+            for update in receive(&mut steps).updates {
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        let state = state.lock().unwrap();
+        let slot0 = |b: &Vec<(usize, usize)>| b.iter().filter(|&&(s, _)| s == 0).count();
+        let slot1 = |b: &Vec<(usize, usize)>| b.iter().filter(|&&(s, _)| s == 1).count();
+        // While the slot-0 request decodes (one row per step), prefill on slot 1
+        // is capped at prefill_budget = 4.
+        for b in &state.batches {
+            if slot0(b) == 1 {
+                assert!(
+                    slot1(b) <= 4,
+                    "mixed step carried {} prefill rows",
+                    slot1(b)
+                );
+            }
+        }
+        assert!(state.batches.iter().any(|b| slot0(b) == 1 && slot1(b) == 4));
+        // The pure-prefill first step used chunk_size (shared 16 / 2 = 8 > 4).
+        assert!(state.batches.iter().any(|b| slot1(b) == 8));
+    }
+
+    #[test]
+    fn pure_prefill_step_uses_full_chunk_not_mixed_budget() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 1,
+                chunk_size: 16,
+                prefill_budget: 4,
+                max_context: 64,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 1],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        let only = handle.submit(request(20, 1));
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut done = false;
+        while !done {
+            for update in receive(&mut steps).updates {
+                if update.id == only.id() && update.terminal.is_some() {
+                    done = true;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.batches[0].len(), 16);
     }
 }

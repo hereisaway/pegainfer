@@ -34,6 +34,8 @@ pub struct ModelOptions {
     pub max_context: usize,
     pub slots: usize,
     pub chunk_size: usize,
+    /// Max prefill rows admitted in a step that also carries decode rows.
+    pub prefill_budget: usize,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TokenInput {
@@ -231,8 +233,10 @@ impl Model {
             "invalid Qwen3 numerical config"
         );
         ensure!(
-            (1..=16).contains(&options.slots) && (1..=512).contains(&options.chunk_size),
-            "slots must be 1..16, chunk size 1..512"
+            (1..=16).contains(&options.slots)
+                && (1..=2048).contains(&options.chunk_size)
+                && (1..=2048).contains(&options.prefill_budget),
+            "slots must be 1..16, chunk size and prefill budget 1..2048"
         );
         ensure!(
             (1..=8192).contains(&options.max_context)
@@ -286,17 +290,18 @@ impl Model {
         let block_num = product(&[options.slots, blocks_per_slot])?;
         let kv_elements = product(&[options.slots, padded_context, k])?;
         let max_rows = options.chunk_size.max(options.slots);
-        let scratch_bytes = product(&[
+        let row_bytes = product(&[
             max_rows,
             sum(&[
                 product(&[7, h])?,
                 product(&[5, q])?,
                 product(&[5, k])?,
                 product(&[4, i])?,
-                c.decodable_vocab,
             ])?,
             2,
         ])?;
+        let logits_bytes = product(&[options.slots, c.decodable_vocab, 2])?;
+        let scratch_bytes = sum(&[row_bytes, logits_bytes])?;
         let budget = sum(&[
             weight_bytes,
             product(&[kv_elements, 4, c.num_hidden_layers])?,
@@ -304,12 +309,13 @@ impl Model {
             512 << 20,
         ])?;
         log::info!(
-            "Ascend Qwen3: SoC {} device {} slots={} context={} chunk={} estimated_bytes={budget}",
+            "Ascend Qwen3: SoC {} device {} slots={} context={} chunk={} prefill_budget={} estimated_bytes={budget}",
             info.soc,
             info.device_id,
             options.slots,
             options.max_context,
-            options.chunk_size
+            options.chunk_size,
+            options.prefill_budget
         );
         let mut files = std::fs::read_dir(path)?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -563,7 +569,7 @@ impl Model {
             gate_up: device.alloc(max_rows * 2 * i)?,
             activation: device.alloc(max_rows * i)?,
             selected: device.alloc(max_rows * h)?,
-            logits: device.alloc(max_rows * c.decodable_vocab)?,
+            logits: device.alloc(options.slots * c.decodable_vocab)?,
             predictions: device.alloc(max_rows)?,
         };
         let rope_cache = rope_cache_table(&device, options.max_context, c.head_dim, c.rope_theta)?;
@@ -867,6 +873,10 @@ impl Model {
             !outputs.is_empty() && outputs.len() <= rows && outputs.iter().all(|&r| r < rows),
             "invalid output row selection"
         );
+        ensure!(
+            outputs.len() <= self.options.slots,
+            "output row count exceeds slot capacity"
+        );
         let mut next = self.lengths.clone();
         for t in input {
             ensure!(
@@ -929,12 +939,6 @@ impl Model {
             &mut temps,
         );
         if let Err(err) = result {
-            // A failed step may still have attention tasks queued that read the
-            // per-run length arrays asynchronously (the aclIntArray handles are
-            // not guaranteed to be value-copied into the executor), so drain the
-            // stream before releasing them. Best effort: the model is poisoned
-            // either way, but the arrays must outlive any in-flight read.
-            let _ = self.device.synchronize();
             for t in temps {
                 crate::device::destroy_int_array(t);
             }

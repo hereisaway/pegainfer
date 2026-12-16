@@ -22,6 +22,7 @@ fn print_topk_logits() -> Result<()> {
             max_context: 64,
             slots: 1,
             chunk_size: 8,
+            prefill_budget: 128,
         },
     )?;
     let input = tokens

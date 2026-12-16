@@ -41,6 +41,7 @@ fn decode_steps_keep_host_memory_flat() -> Result<()> {
             max_context: context,
             slots: 1,
             chunk_size: 32,
+            prefill_budget: 128,
         },
     )?;
     let warmup = 64.min(steps);
