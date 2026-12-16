@@ -76,6 +76,13 @@ struct Active {
     /// Blocks whose hash already existed (owned by another request) -> freed on release.
     skipped: Vec<bool>,
     matched_blocks: usize,
+    /// False after preemption until the request is re-armed with KV blocks.
+    armed: bool,
+    /// While >0 the request is recomputing positions `cursor..recompute_until`
+    /// (prompt + already emitted tokens) into fresh blocks.
+    recompute_until: usize,
+    /// Token positions whose KV has been written (prefix blocks count as written).
+    kv_written: usize,
 }
 struct PrefixEntry {
     id: i32,
@@ -143,9 +150,110 @@ impl<M: Executor> AscendScheduler<M> {
             );
             if valid {
                 if let Some(e) = self.prefix_entries.remove(&h) {
+                    log::info!("Ascend prefix-cache evict block {}", e.id);
                     self.free_blocks.push(e.id as usize);
                 }
             }
+        }
+    }
+    /// Preempt one armed active request with the most blocks: release its KV
+    /// blocks and mark it for recompute (position 0, prompt + emitted tokens).
+    /// Grow one request's private block list on demand (lazy decode allocation).
+    fn ensure_request_blocks(&mut self, idx: usize, want: usize) -> bool {
+        while self.active[idx].blocks.len() < want {
+            self.evict_for(1);
+            if self.free_blocks.is_empty() && !self.preempt_one_except(idx) {
+                return false;
+            }
+            let Some(b) = self.free_blocks.pop() else {
+                return false;
+            };
+            let a = &mut self.active[idx];
+            a.blocks.push(b as i32);
+            a.hashes.push(None);
+            a.skipped.push(false);
+        }
+        let slot = self.active[idx].slot;
+        let blocks = self.active[idx].blocks.clone();
+        self.model.set_slot_blocks(slot, &blocks).is_ok()
+    }
+    fn preempt_one_except(&mut self, exclude: usize) -> bool {
+        let Some(idx) = self
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| *i != exclude && a.armed && !a.blocks.is_empty())
+            .max_by_key(|(_, a)| (a.generated_tokens.is_empty(), a.blocks.len()))
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        Self::release_blocks(
+            &mut self.prefix_entries,
+            &mut self.free_blocks,
+            &mut self.evictor,
+            &mut self.tick,
+            &self.active[idx],
+        );
+        let a = &mut self.active[idx];
+        let prompt_len = a.request.prompt_tokens.len();
+        // If tokens were already emitted, recompute only up to the position
+        // before the last emitted token: the decode step that writes it (and
+        // produces the next logits) follows normally.
+        a.recompute_until = if a.generated_tokens.is_empty() {
+            prompt_len.max(1)
+        } else {
+            (prompt_len + a.generated_tokens.len() - 1).max(1)
+        };
+        a.armed = false;
+        a.cursor = 0;
+        a.kv_written = 0;
+        a.blocks.clear();
+        a.hashes.clear();
+        a.skipped.clear();
+        a.chain.clear();
+        a.prompt_block_hashes.clear();
+        a.matched_blocks = 0;
+        true
+    }
+    /// Try to re-arm preempted active requests (recompute their whole stream)
+    /// before admitting new work.
+    fn arm_preempted(&mut self) {
+        for idx in 0..self.active.len() {
+            let (armed, recompute_until, slot) = {
+                let a = &self.active[idx];
+                (a.armed, a.recompute_until, a.slot)
+            };
+            if armed {
+                continue;
+            }
+            let need = recompute_until.div_ceil(self.block_size).max(1);
+            if need > self.blocks_per_slot {
+                continue;
+            }
+            self.evict_for(need);
+            if self.free_blocks.len() < need {
+                continue;
+            }
+            let mut blocks = Vec::with_capacity(need);
+            for _ in 0..need {
+                blocks.push(self.free_blocks.pop().expect("checked free blocks") as i32);
+            }
+            if self.model.set_slot_blocks(slot, &blocks).is_err()
+                || self.model.set_slot_position(slot, 0).is_err()
+            {
+                self.free_blocks.extend(blocks.iter().map(|&b| b as usize));
+                continue;
+            }
+            let a = &mut self.active[idx];
+            a.blocks = blocks;
+            a.hashes = vec![None; need];
+            a.skipped = vec![false; need];
+            a.chain.clear();
+            a.prompt_block_hashes.clear();
+            a.matched_blocks = 0;
+            a.cursor = 0;
+            a.armed = true;
         }
     }
     /// Release every block of a finished/aborted request. Registered blocks
@@ -232,6 +340,7 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             }
         }
         self.active = keep;
+        self.arm_preempted();
         let mut waiting = VecDeque::new();
         while let Some(q) = self.waiting.pop_front() {
             if ledger.is_aborted(q.id) {
@@ -256,14 +365,17 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 continue;
             }
             let prompt_len = r.prompt_tokens.len();
-            let need = prompt_len
+            let need_total = prompt_len
                 .saturating_add(r.max_tokens)
                 .div_ceil(self.block_size);
             ensure!(
-                need > 0 && need <= self.blocks_per_slot,
-                "request needs {need} KV blocks (max {})",
+                need_total > 0 && need_total <= self.blocks_per_slot,
+                "request would need {need_total} KV blocks (max {})",
                 self.blocks_per_slot
             );
+            // Lazy allocation: reserve only the prompt's blocks at admission;
+            // decode blocks grow on demand as positions cross block boundaries.
+            let need = prompt_len.div_ceil(self.block_size);
             if self.free.is_empty() {
                 waiting.push_back(q);
                 continue;
@@ -301,6 +413,14 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             let matched_tokens = matched_blocks * self.block_size;
             let private_need = need - matched_blocks;
             self.evict_for(private_need);
+            let mut attempts = 0;
+            while self.free_blocks.len() < private_need && attempts < 64 {
+                attempts += 1;
+                if !self.preempt_one_except(usize::MAX) {
+                    break;
+                }
+                self.evict_for(private_need);
+            }
             if self.free_blocks.len() < private_need {
                 waiting.push_back(q);
                 continue;
@@ -349,6 +469,9 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 generated_tokens: Vec::new(),
                 skipped,
                 matched_blocks,
+                armed: true,
+                recompute_until: 0,
+                kv_written: matched_tokens,
             });
         }
         self.waiting = waiting;
@@ -360,55 +483,98 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
         let mut input = Vec::new();
         let mut outputs = Vec::new();
         let mut owners = Vec::new();
+        let mut row_counts = vec![0usize; self.active.len()];
         // Decode rows first, then fair shares of prefill. All selected rows execute
         // in a single ragged batch; causal masking uses each row's own position.
-        for (idx, a) in self.active.iter().enumerate() {
-            if a.cursor == a.request.prompt_tokens.len() {
-                outputs.push(input.len());
-                owners.push(idx);
-                input.push(TokenInput {
-                    token: a.last,
-                    slot: a.slot,
-                    position: a.cursor + a.generated - 1,
-                });
+        for idx in 0..self.active.len() {
+            let (eligible, last, slot, pos, want) = {
+                let a = &self.active[idx];
+                let eligible =
+                    a.armed && a.recompute_until == 0 && a.cursor == a.request.prompt_tokens.len();
+                let pos = a.cursor + a.generated.saturating_sub(1);
+                let want = pos / self.block_size + 1;
+                (eligible, a.last, a.slot, pos, want)
+            };
+            if !eligible || want > self.blocks_per_slot {
+                continue;
             }
+            if self.active[idx].blocks.len() < want && !self.ensure_request_blocks(idx, want) {
+                continue; // KV pressure: leave this decode row to a later step
+            }
+            outputs.push(input.len());
+            owners.push(idx);
+            row_counts[idx] += 1;
+            input.push(TokenInput {
+                token: last,
+                slot,
+                position: pos,
+            });
         }
+        let decode_rows = input.len();
         // Decode-aware prefill budget: a mixed step (decode rows present) caps
-        // prefill at `prefill_budget` so decodes are not stalled by a wide
-        // prefill step; a pure-prefill step may use the full `chunk_size`.
-        let prefill_cap = if input.is_empty() {
+        // prefill at `prefill_budget` so decodes are not stalled; a pure-prefill
+        // step may use the full `chunk_size`.
+        let prefill_cap = if decode_rows == 0 {
             opts.chunk_size
         } else {
             opts.prefill_budget.min(opts.chunk_size)
         };
         let mut prefill_left = cap.saturating_sub(input.len()).min(prefill_cap);
+        let prefill_end_of = |a: &Active| -> usize {
+            if a.recompute_until > 0 {
+                a.recompute_until
+            } else {
+                a.request.prompt_tokens.len()
+            }
+        };
         let prefills = self
             .active
             .iter()
-            .filter(|a| a.cursor < a.request.prompt_tokens.len())
+            .filter(|a| a.armed && a.cursor < prefill_end_of(a))
             .count();
         let share = prefill_left.checked_div(prefills).unwrap_or(0);
         for (idx, a) in self.active.iter_mut().enumerate() {
-            if a.cursor == a.request.prompt_tokens.len() {
+            if !a.armed {
                 continue;
             }
-            let take = share
-                .max(1)
-                .min(a.request.prompt_tokens.len() - a.cursor)
-                .min(prefill_left);
+            let prefill_end = prefill_end_of(a);
+            if a.cursor >= prefill_end {
+                continue;
+            }
+            let prompt_len = a.request.prompt_tokens.len();
+            let take = share.max(1).min(prefill_end - a.cursor).min(prefill_left);
             prefill_left -= take;
             for pos in a.cursor..a.cursor + take {
+                let token = if pos < prompt_len {
+                    a.request.prompt_tokens[pos]
+                } else {
+                    a.generated_tokens[pos - prompt_len]
+                };
                 input.push(TokenInput {
-                    token: a.request.prompt_tokens[pos],
+                    token,
                     slot: a.slot,
                     position: pos,
                 });
             }
+            row_counts[idx] += take;
             a.cursor += take;
-            if take > 0 && a.cursor == a.request.prompt_tokens.len() {
-                outputs.push(input.len() - 1);
-                owners.push(idx);
+            if take > 0 && a.cursor == prefill_end {
+                if a.recompute_until > 0 {
+                    let had_generated = a.generated > 0;
+                    a.recompute_until = 0;
+                    a.cursor = prompt_len;
+                    if !had_generated {
+                        outputs.push(input.len() - 1);
+                        owners.push(idx);
+                    }
+                } else {
+                    outputs.push(input.len() - 1);
+                    owners.push(idx);
+                }
             }
+        }
+        if input.is_empty() {
+            return Ok(());
         }
         // A pure intermediate prefill still advances state; discard its one scored row.
         let scoring = if outputs.is_empty() {
@@ -417,6 +583,9 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             outputs.clone()
         };
         let tokens = self.model.forward(&input, &scoring)?;
+        for (idx, a) in self.active.iter_mut().enumerate() {
+            a.kv_written += row_counts[idx];
+        }
         // Register fully written blocks (prompt AND decode tokens): once a
         // block has `block_size` tokens written, chain-hash it and publish it
         // in the prefix cache (refcount starts at 1: this request owns it).
@@ -425,12 +594,7 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             for idx in 0..self.active.len() {
                 let a = &mut self.active[idx];
                 let prompt_len = a.request.prompt_tokens.len();
-                let written = if a.cursor < prompt_len {
-                    a.cursor
-                } else {
-                    prompt_len + a.generated.saturating_sub(1)
-                };
-                let done = written / bs;
+                let done = a.kv_written / bs;
                 while a.chain.len() < done {
                     let i = a.chain.len();
                     let start = i * bs;
@@ -1106,5 +1270,137 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.positions[0], (0, 0));
         assert_eq!(state.positions[1], (0, 1024));
+    }
+
+    #[test]
+    fn preemption_recomputes_without_duplicating_tokens() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 3,
+                kv_blocks: 3,
+                chunk_size: 64,
+                prefill_budget: 64,
+                max_context: 2048,
+                prefix_cache: false,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 3],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        // Needs 2 blocks; B (1) and C (1) cannot all fit in 3 blocks, so C's
+        // admission preempts A (most blocks) and A later recomputes.
+        let a = handle.submit(request_with(vec![3; 1200], 2));
+        let b = handle.submit(request_with(vec![4; 100], 2));
+        let c = handle.submit(request_with(vec![5; 100], 2));
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut finished = 0;
+        let mut a_tokens = 0usize;
+        while finished < 3 {
+            for update in receive(&mut steps).updates {
+                if update.id == a.id() {
+                    a_tokens += update.tokens.len();
+                }
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        assert_eq!(a_tokens, 2, "recompute must not duplicate emitted tokens");
+        let _ = (b, c);
+        let state = state.lock().unwrap();
+        assert!(
+            state.block_assignments.len() >= 4,
+            "expected A, B, C + re-armed A assignments, got {}",
+            state.block_assignments.len()
+        );
+    }
+
+    #[test]
+    fn lazy_decode_allocation_admits_three_requests_in_three_blocks() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 3,
+                kv_blocks: 3,
+                chunk_size: 64,
+                prefill_budget: 64,
+                max_context: 1025,
+                prefix_cache: false,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 3],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        // Each request reserves only its 1 prompt block at admission; with the
+        // old prompt+max_tokens reservation each needed 2 blocks (3*2 > 3).
+        for _ in 0..3 {
+            handle.submit(request_with(vec![3; 100], 925));
+        }
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut finished = 0;
+        while finished < 3 {
+            for update in receive(&mut steps).updates {
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.block_assignments.len(), 3);
+        assert!(state.block_assignments.iter().all(|(_, b)| b.len() == 1));
+    }
+
+    #[test]
+    fn preemption_after_generated_tokens_recomputes_and_continues() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 2,
+                kv_blocks: 2,
+                chunk_size: 64,
+                prefill_budget: 64,
+                max_context: 2048,
+                prefix_cache: false,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 2],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        // A keeps 1 block and decodes; B occupies the second block and finishes;
+        // C (needs 2 blocks) then preempts A while A has already emitted tokens.
+        let a = handle.submit(request_with(vec![3; 10], 50));
+        let b = handle.submit(request_with(vec![4; 100], 5));
+        let c = handle.submit(request_with(vec![5; 1200], 1));
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut finished = 0;
+        let (mut a_tokens, mut b_tokens, mut c_tokens) = (0usize, 0usize, 0usize);
+        while finished < 3 {
+            for update in receive(&mut steps).updates {
+                if update.id == a.id() {
+                    a_tokens += update.tokens.len();
+                } else if update.id == b.id() {
+                    b_tokens += update.tokens.len();
+                } else if update.id == c.id() {
+                    c_tokens += update.tokens.len();
+                }
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        assert_eq!((a_tokens, b_tokens, c_tokens), (50, 5, 1));
     }
 }
