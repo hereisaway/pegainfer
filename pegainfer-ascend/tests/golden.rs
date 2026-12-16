@@ -122,6 +122,7 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
             device: 0,
             max_context: 512,
             slots: 4,
+            kv_blocks: 4,
             chunk_size: 128,
             prefill_budget: 128,
         },

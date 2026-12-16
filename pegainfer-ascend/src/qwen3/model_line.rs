@@ -30,6 +30,9 @@ struct AscendArgs {
     /// Maximum prefill rows in a step that also carries decode rows.
     #[arg(long, default_value_t = 128)]
     ascend_prefill_budget: usize,
+    /// Total physical KV blocks in the paged pool (default: slots x blocks per request).
+    #[arg(long)]
+    ascend_kv_blocks: Option<usize>,
 }
 impl ModelLine for AscendQwen3Line {
     fn name(&self) -> &'static str {
@@ -70,10 +73,15 @@ impl ModelLine for AscendQwen3Line {
     }
     fn launch(&self, ctx: &LaunchContext<'_>) -> anyhow::Result<LaunchedEngine> {
         let args = AscendArgs::from_arg_matches(ctx.matches)?;
+        let (block_size, blocks_per_slot, _) = super::model::kv_layout(args.ascend_max_context);
+        let kv_blocks = args
+            .ascend_kv_blocks
+            .unwrap_or(args.ascend_slots * blocks_per_slot);
         let o = ModelOptions {
             device: ctx.shared.device_ordinal,
             max_context: args.ascend_max_context,
             slots: args.ascend_slots,
+            kv_blocks,
             chunk_size: args.ascend_chunk_size,
             prefill_budget: args.ascend_prefill_budget,
         };
@@ -96,8 +104,8 @@ impl ModelLine for AscendQwen3Line {
             schedulers: vec![scheduler],
             info: EngineInfo {
                 kv_capacity: Some(KvCapacity {
-                    total_blocks: o.slots * o.max_context,
-                    block_size: 1,
+                    total_blocks: o.kv_blocks,
+                    block_size,
                 }),
                 servable_len: Some(o.max_context as u32),
                 max_num_seqs: None,

@@ -33,6 +33,8 @@ pub struct ModelOptions {
     pub device: usize,
     pub max_context: usize,
     pub slots: usize,
+    /// Total physical KV blocks in the shared paged pool (0..kv_blocks).
+    pub kv_blocks: usize,
     pub chunk_size: usize,
     /// Max prefill rows admitted in a step that also carries decode rows.
     pub prefill_budget: usize,
@@ -77,11 +79,12 @@ pub struct Model {
     mask: Buffer<i8>,
     scratch: Scratch,
     lengths: Vec<usize>,
+    /// Per-logical-slot list of physical KV block ids (paged pool).
+    slot_blocks: Vec<Vec<i32>>,
     last_output_rows: usize,
     poisoned: bool,
     block_size: usize,
     blocks_per_slot: usize,
-    padded_context: usize,
     block_num: usize,
 }
 fn product(values: &[usize]) -> Result<usize> {
@@ -172,7 +175,7 @@ fn rope_cache_table(
 
 /// Paged KV cache geometry: each slot owns `blocks_per_slot` blocks of
 /// `block_size` tokens; `block_size` is 16-aligned (<= 1024).
-fn kv_layout(context: usize) -> (usize, usize, usize) {
+pub(crate) fn kv_layout(context: usize) -> (usize, usize, usize) {
     let block_size = (context.min(1024) / 16 * 16).max(16);
     let blocks_per_slot = context.div_ceil(block_size);
     (block_size, blocks_per_slot, blocks_per_slot * block_size)
@@ -243,6 +246,11 @@ impl Model {
                 && options.max_context <= c.max_position_embeddings,
             "context exceeds the backend/checkpoint limit"
         );
+        let (_, min_blocks_per_slot, _) = kv_layout(options.max_context);
+        ensure!(
+            options.kv_blocks >= min_blocks_per_slot && options.kv_blocks <= 1_048_576,
+            "kv_blocks must be >= blocks per request ({min_blocks_per_slot}) and <= 1048576"
+        );
         c.decodable_vocab =
             pegainfer_frontend::decodable_vocab::decodable_vocab_width(path_str)?.min(c.vocab_size);
         ensure!(c.decodable_vocab > 0, "empty decodable vocabulary");
@@ -286,9 +294,9 @@ impl Model {
         let weight_bytes = specs
             .values()
             .try_fold(0usize, |s, d| sum(&[s, product(&[product(d)?, 2])?]))?;
-        let (block_size, blocks_per_slot, padded_context) = kv_layout(options.max_context);
-        let block_num = product(&[options.slots, blocks_per_slot])?;
-        let kv_elements = product(&[options.slots, padded_context, k])?;
+        let (block_size, blocks_per_slot, _padded_context) = kv_layout(options.max_context);
+        let block_num = options.kv_blocks;
+        let kv_elements = product(&[block_num, block_size, k])?;
         let max_rows = options.chunk_size.max(options.slots);
         let row_bytes = product(&[
             max_rows,
@@ -309,10 +317,11 @@ impl Model {
             512 << 20,
         ])?;
         log::info!(
-            "Ascend Qwen3: SoC {} device {} slots={} context={} chunk={} prefill_budget={} estimated_bytes={budget}",
+            "Ascend Qwen3: SoC {} device {} slots={} kv_blocks={} context={} chunk={} prefill_budget={} estimated_bytes={budget}",
             info.soc,
             info.device_id,
             options.slots,
+            options.kv_blocks,
             options.max_context,
             options.chunk_size,
             options.prefill_budget
@@ -599,11 +608,18 @@ impl Model {
             mask,
             scratch,
             lengths: vec![0; options.slots],
+            slot_blocks: (0..options.slots)
+                .map(|s| {
+                    (0..blocks_per_slot)
+                        .map(|k| (s * blocks_per_slot + k) as i32)
+                        .filter(|&b| (b as usize) < block_num)
+                        .collect::<Vec<i32>>()
+                })
+                .collect(),
             last_output_rows: 0,
             poisoned: false,
             block_size,
             blocks_per_slot,
-            padded_context,
             block_num,
         })
     }
@@ -627,6 +643,29 @@ impl Model {
         ensure!(slot < self.options.slots, "slot out of range");
         self.device.synchronize()?;
         self.lengths[slot] = 0;
+        Ok(())
+    }
+    /// KV geometry: `(block_size, max_blocks_per_request, total_blocks)`.
+    pub fn kv_geometry(&self) -> (usize, usize, usize) {
+        (self.block_size, self.blocks_per_slot, self.block_num)
+    }
+    /// Assign the physical KV blocks backing a logical slot. The scheduler's
+    /// block pool calls this on admission; ids must be in `0..block_num`.
+    pub fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()> {
+        ensure!(slot < self.options.slots, "slot out of range");
+        ensure!(
+            !blocks.is_empty() && blocks.len() <= self.blocks_per_slot,
+            "slot block table length {} outside 1..={}",
+            blocks.len(),
+            self.blocks_per_slot
+        );
+        ensure!(
+            blocks
+                .iter()
+                .all(|&b| b >= 0 && (b as usize) < self.block_num),
+            "slot block id out of range"
+        );
+        self.slot_blocks[slot] = blocks.to_vec();
         Ok(())
     }
     /// Append a ragged batch; every slot's positions must extend its current prefix.
@@ -892,6 +931,12 @@ impl Model {
                 t.position,
                 next[t.slot]
             );
+            ensure!(
+                (t.position / self.block_size) < self.slot_blocks[t.slot].len(),
+                "position {} exceeds assigned KV blocks for slot {}",
+                t.position,
+                t.slot
+            );
             next[t.slot] += 1;
         }
         // Any subsequent error may leave partially written KV. Validation errors
@@ -899,7 +944,6 @@ impl Model {
         self.poisoned = true;
         self.last_output_rows = 0;
         let context = self.options.max_context;
-        let padded_context = self.padded_context;
         let blocks_per_slot = self.blocks_per_slot;
         {
             let s = &mut self.scratch;
@@ -917,13 +961,19 @@ impl Model {
             s.rope_idx.write(&ridx)?;
             let kids = input
                 .iter()
-                .map(|t| t.slot as i64 * padded_context as i64 + t.position as i64)
+                .map(|t| {
+                    let blocks = &self.slot_blocks[t.slot];
+                    let bi = t.position / self.block_size;
+                    let off = t.position % self.block_size;
+                    blocks[bi] as i64 * self.block_size as i64 + off as i64
+                })
                 .collect::<Vec<_>>();
             s.kv_index.write(&kids)?;
             let mut bt = Vec::with_capacity(rows * blocks_per_slot);
             for t in input {
+                let blocks = &self.slot_blocks[t.slot];
                 for k in 0..blocks_per_slot {
-                    bt.push((t.slot * blocks_per_slot + k) as i32);
+                    bt.push(blocks.get(k).copied().unwrap_or(0));
                 }
             }
             s.block_table.write(&bt)?;

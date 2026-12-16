@@ -40,6 +40,7 @@ fn decode_steps_keep_host_memory_flat() -> Result<()> {
             device: 0,
             max_context: context,
             slots: 1,
+            kv_blocks: 1,
             chunk_size: 32,
             prefill_budget: 128,
         },

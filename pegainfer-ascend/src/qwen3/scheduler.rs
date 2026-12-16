@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use anyhow::Result;
+use anyhow::ensure;
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
@@ -23,6 +24,8 @@ pub(super) trait Executor: Send {
     fn eos_ids(&self) -> &[u32];
     fn reset_slot(&mut self, slot: usize) -> Result<()>;
     fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>>;
+    fn kv_geometry(&self) -> (usize, usize, usize);
+    fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()>;
 }
 
 impl Executor for Model {
@@ -41,6 +44,12 @@ impl Executor for Model {
     fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
         Self::forward(self, input, outputs)
     }
+    fn kv_geometry(&self) -> (usize, usize, usize) {
+        Self::kv_geometry(self)
+    }
+    fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()> {
+        Self::set_slot_blocks(self, slot, blocks)
+    }
 }
 struct Active {
     id: RequestId,
@@ -49,21 +58,31 @@ struct Active {
     cursor: usize,
     generated: usize,
     last: u32,
+    blocks: Vec<i32>,
 }
 pub(super) struct AscendScheduler<M = Model> {
     model: M,
     waiting: VecDeque<QueuedRequest>,
     active: Vec<Active>,
     free: Vec<usize>,
+    free_blocks: Vec<usize>,
+    block_size: usize,
+    blocks_per_slot: usize,
+    total_blocks: usize,
 }
 impl<M: Executor> AscendScheduler<M> {
     pub(super) fn new(model: M) -> Self {
         let slots = model.options().slots;
+        let (block_size, blocks_per_slot, block_num) = model.kv_geometry();
         Self {
             model,
             waiting: VecDeque::new(),
             active: Vec::new(),
             free: (0..slots).rev().collect(),
+            free_blocks: (0..block_num).rev().collect(),
+            block_size,
+            blocks_per_slot,
+            total_blocks: block_num,
         }
     }
     fn unsupported(&self, r: &Request) -> Option<String> {
@@ -95,12 +114,11 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
         self.waiting.push_back(r);
     }
     fn metrics(&self) -> SchedulerMetrics {
-        let o = self.model.options();
         SchedulerMetrics {
             num_running_reqs: self.active.len() as _,
             num_waiting_reqs: self.waiting.len() as _,
-            kv_used_blocks: (self.active.len() * o.max_context) as _,
-            kv_total_blocks: (o.slots * o.max_context) as _,
+            kv_used_blocks: (self.total_blocks - self.free_blocks.len()) as _,
+            kv_total_blocks: self.total_blocks as _,
             ..Default::default()
         }
     }
@@ -111,6 +129,8 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 ledger.retire(a.id);
                 self.model.reset_slot(a.slot)?;
                 self.free.push(a.slot);
+                self.free_blocks
+                    .extend(a.blocks.iter().map(|&b| b as usize));
             } else {
                 keep.push(a);
             }
@@ -139,19 +159,39 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 );
                 continue;
             }
-            if let Some(slot) = self.free.pop() {
-                ledger.admit(q.id);
-                self.active.push(Active {
-                    id: q.id,
-                    request: q.request,
-                    slot,
-                    cursor: 0,
-                    generated: 0,
-                    last: 0,
-                });
-            } else {
+            let need = r
+                .prompt_tokens
+                .len()
+                .saturating_add(r.max_tokens)
+                .div_ceil(self.block_size);
+            ensure!(
+                need > 0 && need <= self.blocks_per_slot,
+                "request needs {need} KV blocks (max {})",
+                self.blocks_per_slot
+            );
+            if self.free.is_empty() || self.free_blocks.len() < need {
                 waiting.push_back(q);
+                continue;
             }
+            let slot = self.free.pop().expect("checked free slot");
+            let blocks: Vec<i32> = (0..need)
+                .map(|_| self.free_blocks.pop().expect("checked free blocks") as i32)
+                .collect();
+            if let Err(err) = self.model.set_slot_blocks(slot, &blocks) {
+                self.free.push(slot);
+                self.free_blocks.extend(blocks.iter().map(|&b| b as usize));
+                return Err(err);
+            }
+            ledger.admit(q.id);
+            self.active.push(Active {
+                id: q.id,
+                request: q.request,
+                slot,
+                cursor: 0,
+                generated: 0,
+                last: 0,
+                blocks,
+            });
         }
         self.waiting = waiting;
         if self.active.is_empty() {
@@ -247,6 +287,8 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
             if finished[idx] {
                 self.model.reset_slot(a.slot)?;
                 self.free.push(a.slot);
+                self.free_blocks
+                    .extend(a.blocks.iter().map(|&b| b as usize));
             } else {
                 keep.push(a);
             }
@@ -276,6 +318,7 @@ mod tests {
     struct Observed {
         batches: Vec<Vec<(usize, usize)>>,
         resets: Vec<usize>,
+        block_assignments: Vec<(usize, Vec<i32>)>,
         abort_during_forward: Option<Arc<RequestControl>>,
         fail: bool,
     }
@@ -297,6 +340,19 @@ mod tests {
         fn reset_slot(&mut self, slot: usize) -> Result<()> {
             self.observed.lock().unwrap().resets.push(slot);
             self.lengths[slot] = 0;
+            Ok(())
+        }
+        fn kv_geometry(&self) -> (usize, usize, usize) {
+            let (block_size, blocks_per_slot, _) =
+                crate::qwen3::model::kv_layout(self.options.max_context);
+            (block_size, blocks_per_slot, self.options.kv_blocks)
+        }
+        fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()> {
+            self.observed
+                .lock()
+                .unwrap()
+                .block_assignments
+                .push((slot, blocks.to_vec()));
             Ok(())
         }
         fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
@@ -345,10 +401,12 @@ mod tests {
         max_context: usize,
     ) -> (TestExecutor, Arc<Mutex<Observed>>) {
         let state = Arc::new(Mutex::new(Observed::default()));
+        let (_, blocks_per_slot, _) = crate::qwen3::model::kv_layout(max_context);
         (
             TestExecutor {
                 options: ModelOptions {
                     slots,
+                    kv_blocks: slots * blocks_per_slot,
                     chunk_size,
                     prefill_budget: 128,
                     max_context,
@@ -494,6 +552,7 @@ mod tests {
         let model = TestExecutor {
             options: ModelOptions {
                 slots: 2,
+                kv_blocks: 2,
                 chunk_size: 16,
                 prefill_budget: 4,
                 max_context: 64,
@@ -542,6 +601,7 @@ mod tests {
         let model = TestExecutor {
             options: ModelOptions {
                 slots: 1,
+                kv_blocks: 1,
                 chunk_size: 16,
                 prefill_budget: 4,
                 max_context: 64,
@@ -566,5 +626,57 @@ mod tests {
         join.join().unwrap();
         let state = state.lock().unwrap();
         assert_eq!(state.batches[0].len(), 16);
+    }
+
+    #[test]
+    fn block_pool_limits_admission_before_slots() {
+        let state = Arc::new(Mutex::new(Observed::default()));
+        let model = TestExecutor {
+            options: ModelOptions {
+                slots: 3,
+                kv_blocks: 3,
+                chunk_size: 64,
+                prefill_budget: 64,
+                max_context: 2048,
+                device: 0,
+            },
+            observed: state.clone(),
+            lengths: vec![0; 3],
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        // block_size=1024, blocks_per_request=2: prompts need ceil((p+max)/1024).
+        handle.submit(request(1200, 1)); // 2 blocks
+        handle.submit(request(100, 1)); // 1 block
+        handle.submit(request(100, 1)); // 1 block -> waits for blocks (3 total)
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut finished = 0;
+        while finished < 3 {
+            for update in receive(&mut steps).updates {
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        let state = state.lock().unwrap();
+        for batch in &state.batches {
+            let mut slots: Vec<usize> = batch.iter().map(|&(s, _)| s).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            assert!(
+                slots.len() <= 2,
+                "batch held {} distinct slots with only 3 KV blocks",
+                slots.len()
+            );
+        }
+        assert_eq!(state.block_assignments[0].1.len(), 2);
+        assert_eq!(state.block_assignments[1].1.len(), 1);
+        let first: std::collections::HashSet<i32> =
+            state.block_assignments[0].1.iter().copied().collect();
+        let second: std::collections::HashSet<i32> =
+            state.block_assignments[1].1.iter().copied().collect();
+        assert!(first.is_disjoint(&second));
     }
 }

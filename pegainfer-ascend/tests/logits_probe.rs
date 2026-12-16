@@ -21,6 +21,7 @@ fn print_topk_logits() -> Result<()> {
             device: 0,
             max_context: 64,
             slots: 1,
+            kv_blocks: 1,
             chunk_size: 8,
             prefill_budget: 128,
         },
