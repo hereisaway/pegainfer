@@ -726,6 +726,28 @@ impl<T: DeviceRepr> Buffer<T> {
             })
         })
     }
+    /// Upload `bytes` into the device buffer starting at `offset_bytes`.
+    pub fn write_bytes_at(&self, offset_bytes: usize, bytes: &[u8]) -> Result<()> {
+        let total = self.len * std::mem::size_of::<T>();
+        ensure!(
+            offset_bytes
+                .checked_add(bytes.len())
+                .is_some_and(|end| end <= total),
+            "host write exceeds device buffer"
+        );
+        let dst = unsafe { self.raw.cast::<u8>().add(offset_bytes) };
+        self.device.run(|_| {
+            check({
+                sys::aclrtMemcpy(
+                    dst.cast(),
+                    bytes.len(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    sys::ACL_MEMCPY_HOST_TO_DEVICE,
+                )
+            })
+        })
+    }
     pub fn read(&self, len: usize) -> Result<Vec<T>> {
         ensure!(len <= self.len, "host read exceeds device buffer");
         // Reads are the sampling / test boundary: make every enqueued op
