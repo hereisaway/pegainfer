@@ -7,6 +7,7 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use half::bf16;
+use rayon::prelude::*;
 
 use super::config::Config;
 use crate::device::Buffer;
@@ -14,8 +15,10 @@ use crate::device::Device;
 use crate::ops;
 
 type Weight = Arc<Buffer<bf16>>;
-type GateUpParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>)>;
-type QkvParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>;
+/// Layer index -> (combined device NZ buffer, per-part written flags: gate/up).
+type GateUpParts = HashMap<usize, (Buffer<bf16>, [bool; 2])>;
+/// Layer index -> (combined device NZ buffer, per-part written flags: q/k/v).
+type QkvParts = HashMap<usize, (Buffer<bf16>, [bool; 3])>;
 struct Layer {
     input_norm: Weight,
     post_norm: Weight,
@@ -115,39 +118,99 @@ fn is_linear(name: &str) -> bool {
     .iter()
     .any(|s| name.ends_with(&format!("{s}.weight")))
 }
-/// Transpose the first `rows` rows of a `[_, cols]` matrix into `[cols, rows]`.
-/// `rows` is the full height for linear weights, or the decodable-vocabulary
-/// prefix for the language head (which is packed with a shorter row stride).
-fn transpose(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    let mut out = vec![0u8; rows * cols * 2];
-    for r in 0..rows {
-        for c in 0..cols {
-            let src = (r * cols + c) * 2;
-            let dst = (c * rows + r) * 2;
-            out[dst..dst + 2].copy_from_slice(&bytes[src..src + 2]);
-        }
+/// Transpose blocks `nb0..nb0+count` of a row-major BF16 `[n, k]` weight and
+/// pack them into FRACTAL_NZ storage `[ceil(n/16), ceil(k/16)*16, 16]` for an
+/// ACLNN `[k, n]` weight, writing into `dst` (length `count * block_bytes`).
+/// `n` and `k` are the checkpoint's `[out, in]` dims; the NZ blocks of two
+/// parts can be concatenated when their `k` matches (q/k/v, gate/up).
+fn pack_transposed_nz_blocks_into(
+    dst: &mut [u8],
+    src: &[u8],
+    n: usize,
+    k: usize,
+    nb0: usize,
+    count: usize,
+) {
+    const TILE: usize = 16;
+    let nblocks = n.div_ceil(TILE);
+    let kpad = k.div_ceil(TILE) * TILE;
+    let block_bytes = kpad * TILE * 2;
+    debug_assert!(nb0 + count <= nblocks);
+    debug_assert_eq!(dst.len(), count * block_bytes);
+    if count == 0 || block_bytes == 0 {
+        return;
     }
-    out
-}
-/// Pack a row-major BF16 `[k, n]` matrix into FRACTAL_NZ storage
-/// `[1, ceil(n/16), ceil(k/16)*16, 16]`, matching aclnnMatmulWeightNz.
-fn pack_nz(bytes: &[u8], k: usize, n: usize) -> Vec<u8> {
-    let nblocks = n.div_ceil(16);
-    let kpad = k.div_ceil(16) * 16;
-    let mut out = vec![0u8; nblocks * kpad * 16 * 2];
-    for nb in 0..nblocks {
-        for kk in 0..kpad {
-            for j in 0..16 {
-                let col = nb * 16 + j;
-                let dst = ((nb * kpad + kk) * 16 + j) * 2;
-                if kk < k && col < n {
-                    let src = (kk * n + col) * 2;
-                    out[dst..dst + 2].copy_from_slice(&bytes[src..src + 2]);
+    let kblocks = k.div_ceil(TILE);
+    dst.par_chunks_mut(block_bytes)
+        .enumerate()
+        .for_each(|(bi, block)| {
+            let nb = nb0 + bi;
+            let n0 = nb * TILE;
+            let nrows = (n - n0).min(TILE);
+            let mut tile = [0u16; TILE * TILE];
+            for kb in 0..kblocks {
+                let k0 = kb * TILE;
+                let kcols = (k - k0).min(TILE);
+                tile.fill(0);
+                for j in 0..nrows {
+                    let src_off = ((n0 + j) * k + k0) * 2;
+                    let row = &src[src_off..src_off + kcols * 2];
+                    for (kk, elem) in row.chunks_exact(2).enumerate() {
+                        tile[kk * TILE + j] = u16::from_le_bytes([elem[0], elem[1]]);
+                    }
+                }
+                for kk in 0..kcols {
+                    let dst_off = (k0 + kk) * TILE * 2;
+                    let mut out = [0u8; TILE * 2];
+                    for j in 0..TILE {
+                        out[j * 2..j * 2 + 2].copy_from_slice(&tile[kk * TILE + j].to_le_bytes());
+                    }
+                    block[dst_off..dst_off + TILE * 2].copy_from_slice(&out);
                 }
             }
-        }
+        });
+}
+
+/// Stream a row-major BF16 `[n, k]` weight into `dst` as FRACTAL_NZ, starting
+/// at NZ block `dst_block_off`. Host memory is bounded by a ~16 MiB staging
+/// buffer so multi-GB checkpoints load without cgroup reclaim/swap churn.
+fn upload_packed_nz(
+    dst: &Buffer<bf16>,
+    dst_block_off: usize,
+    src: &[u8],
+    n: usize,
+    k: usize,
+    stage: &mut Vec<u8>,
+) -> Result<()> {
+    const TILE: usize = 16;
+    const STAGE_BYTES: usize = 16 << 20;
+    let nblocks = n.div_ceil(TILE);
+    let kpad = k.div_ceil(TILE) * TILE;
+    let block_bytes = kpad * TILE * 2;
+    if nblocks == 0 || block_bytes == 0 {
+        return Ok(());
     }
-    out
+    let blocks_per_chunk = (STAGE_BYTES / block_bytes).max(1);
+    let chunk_bytes = blocks_per_chunk * block_bytes;
+    if stage.len() < chunk_bytes {
+        stage.resize(chunk_bytes, 0);
+    }
+    let mut nb0 = 0;
+    while nb0 < nblocks {
+        let count = (nblocks - nb0).min(blocks_per_chunk);
+        let bytes = count * block_bytes;
+        pack_transposed_nz_blocks_into(&mut stage[..bytes], src, n, k, nb0, count);
+        let off_bytes = (dst_block_off + nb0) * block_bytes;
+        dst.write_bytes_at(off_bytes, &stage[..bytes])?;
+        nb0 += count;
+    }
+    Ok(())
+}
+
+fn alloc_nz_weight(device: &Device, n: usize, k: usize) -> Result<Buffer<bf16>> {
+    let nblocks = n.div_ceil(16);
+    let kpad = k.div_ceil(16) * 16;
+    device.alloc::<bf16>(nblocks * kpad * 16)
 }
 
 fn rope_cache_table(
@@ -338,41 +401,35 @@ impl Model {
             "no safetensors weights in {}",
             path.display()
         );
+        ensure!(
+            i % 16 == 0 && q_dim % 16 == 0 && k_dim % 16 == 0,
+            "qkv/gate_up dims must be 16-aligned for NZ packing"
+        );
         let mut weights = HashMap::<String, Weight>::new();
         let mut gate_up_parts = GateUpParts::new();
         let mut qkv_parts = QkvParts::new();
-        let mut tied_head: Option<Vec<u8>> = None;
-        // Fuse, upload and release completed gate/up pairs as soon as both
-        // halves are seen, so at most one layer's parts stay on the host at
-        // any time instead of the whole model's (several GiB on 4B+).
+        let mut tied_head: Option<Buffer<bf16>> = None;
+        let mut stage: Vec<u8> = Vec::new();
+        let kpad_h = h.div_ceil(16) * 16;
+        let block_bytes_h = kpad_h * 16 * 2;
+        let i_blocks = i / 16;
+        let q_blocks = q_dim / 16;
+        let k_blocks = k_dim / 16;
+        // Upload a completed gate/up pair as soon as both halves are seen.
         let fuse_ready_pairs =
             |weights: &mut HashMap<String, Weight>, parts: &mut GateUpParts| -> Result<()> {
                 let ready = parts
                     .iter()
-                    .filter(|(_, (g, u))| g.is_some() && u.is_some())
+                    .filter(|(_, (_, done))| done[0] && done[1])
                     .map(|(l, _)| *l)
                     .collect::<Vec<_>>();
                 for l in ready {
-                    let (gate, up) = parts
+                    let (combined, _) = parts
                         .remove(&l)
                         .with_context(|| format!("missing gate/up for layer {l}"))?;
-                    let gate = gate.with_context(|| format!("missing gate for layer {l}"))?;
-                    let up = up.with_context(|| format!("missing up for layer {l}"))?;
-                    ensure!(
-                        gate.len() == h * i * 2 && up.len() == h * i * 2,
-                        "gate/up size for layer {l}"
-                    );
-                    let mut combined = Vec::with_capacity(2 * h * i * 2);
-                    for row in 0..h {
-                        let range = row * i * 2..(row + 1) * i * 2;
-                        combined.extend_from_slice(&gate[range.clone()]);
-                        combined.extend_from_slice(&up[range]);
-                    }
-                    drop(gate);
-                    drop(up);
                     weights.insert(
                         format!("model.layers.{l}.mlp.gate_up.weight"),
-                        Arc::new(device.from_bytes(&pack_nz(&combined, h, 2 * i))?),
+                        Arc::new(combined),
                     );
                 }
                 Ok(())
@@ -382,34 +439,16 @@ impl Model {
             |weights: &mut HashMap<String, Weight>, parts: &mut QkvParts| -> Result<()> {
                 let ready = parts
                     .iter()
-                    .filter(|(_, (q, k, v))| q.is_some() && k.is_some() && v.is_some())
+                    .filter(|(_, (_, done))| done[0] && done[1] && done[2])
                     .map(|(l, _)| *l)
                     .collect::<Vec<_>>();
                 for l in ready {
-                    let (q, k, v) = parts
+                    let (combined, _) = parts
                         .remove(&l)
                         .with_context(|| format!("missing qkv for layer {l}"))?;
-                    let q = q.with_context(|| format!("missing q for layer {l}"))?;
-                    let k = k.with_context(|| format!("missing k for layer {l}"))?;
-                    let v = v.with_context(|| format!("missing v for layer {l}"))?;
-                    ensure!(
-                        q.len() == h * q_dim * 2
-                            && k.len() == h * k_dim * 2
-                            && v.len() == h * k_dim * 2,
-                        "qkv size for layer {l}"
-                    );
-                    let mut combined = Vec::with_capacity((q_dim + 2 * k_dim) * h * 2);
-                    for row in 0..h {
-                        combined.extend_from_slice(&q[row * q_dim * 2..(row + 1) * q_dim * 2]);
-                        combined.extend_from_slice(&k[row * k_dim * 2..(row + 1) * k_dim * 2]);
-                        combined.extend_from_slice(&v[row * k_dim * 2..(row + 1) * k_dim * 2]);
-                    }
-                    drop(q);
-                    drop(k);
-                    drop(v);
                     weights.insert(
                         format!("model.layers.{l}.self_attn.qkv.weight"),
-                        Arc::new(device.from_bytes(&pack_nz(&combined, h, q_dim + 2 * k_dim))?),
+                        Arc::new(combined),
                     );
                 }
                 Ok(())
@@ -433,74 +472,83 @@ impl Model {
                         || name.ends_with(".self_attn.k_proj.weight")
                         || name.ends_with(".self_attn.v_proj.weight");
                     if qkv_part {
-                        ensure!(!weights.contains_key(name), "duplicate tensor {name}");
-                        let raw = transpose(t.data(), shape[0], shape[1]);
                         let layer = name
                             .split('.')
                             .nth(2)
                             .and_then(|value| value.parse::<usize>().ok())
                             .context("qkv layer index")?;
-                        let entry = qkv_parts.entry(layer).or_default();
-                        if name.ends_with("q_proj.weight") {
-                            ensure!(entry.0.is_none(), "duplicate q {name}");
-                            entry.0 = Some(raw);
-                        } else if name.ends_with("k_proj.weight") {
-                            ensure!(entry.1.is_none(), "duplicate k {name}");
-                            entry.1 = Some(raw);
-                        } else {
-                            ensure!(entry.2.is_none(), "duplicate v {name}");
-                            entry.2 = Some(raw);
+                        let (part_idx, out_dim, start_block, part_blocks) =
+                            if name.ends_with("q_proj.weight") {
+                                (0usize, q_dim, 0usize, q_blocks)
+                            } else if name.ends_with("k_proj.weight") {
+                                (1, k_dim, q_blocks, k_blocks)
+                            } else {
+                                (2, k_dim, q_blocks + k_blocks, k_blocks)
+                            };
+                        if !qkv_parts.contains_key(&layer) {
+                            let total_blocks = q_blocks + 2 * k_blocks;
+                            let buf = device.alloc::<bf16>(total_blocks * kpad_h * 16)?;
+                            qkv_parts.insert(layer, (buf, [false; 3]));
                         }
+                        let entry = qkv_parts.get_mut(&layer).expect("qkv entry");
+                        ensure!(!entry.1[part_idx], "duplicate {name}");
+                        upload_packed_nz(&entry.0, start_block, t.data(), out_dim, h, &mut stage)?;
+                        entry.1[part_idx] = true;
                         continue;
                     }
                     let gate_or_up = name.ends_with(".mlp.gate_proj.weight")
                         || name.ends_with(".mlp.up_proj.weight");
-                    let data = if gate_or_up {
-                        // Keep raw [h, i] so gate/up can be concatenated
-                        // before packing.
-                        transpose(t.data(), shape[0], shape[1])
-                    } else if name == "lm_head.weight" {
-                        let raw = transpose(t.data(), c.decodable_vocab, h);
-                        pack_nz(&raw, h, c.decodable_vocab)
-                    } else if is_linear(name) {
-                        let raw = transpose(t.data(), shape[0], shape[1]);
-                        pack_nz(&raw, shape[1], shape[0])
-                    } else {
-                        t.data().to_vec()
-                    };
-                    if name == "model.embed_tokens.weight" && c.tie_word_embeddings {
-                        let raw = transpose(t.data(), c.decodable_vocab, h);
-                        tied_head = Some(pack_nz(&raw, h, c.decodable_vocab));
-                    }
                     if gate_or_up {
                         let layer = name
                             .split('.')
                             .nth(2)
                             .and_then(|value| value.parse::<usize>().ok())
                             .context("gate/up layer index")?;
-                        let entry = gate_up_parts.entry(layer).or_default();
-                        if name.ends_with("gate_proj.weight") {
-                            ensure!(entry.0.is_none(), "duplicate gate {name}");
-                            entry.0 = Some(data);
-                        } else {
-                            ensure!(entry.1.is_none(), "duplicate up {name}");
-                            entry.1 = Some(data);
+                        let part_idx = usize::from(name.ends_with(".mlp.up_proj.weight"));
+                        if !gate_up_parts.contains_key(&layer) {
+                            let buf = device.alloc::<bf16>(2 * i_blocks * kpad_h * 16)?;
+                            gate_up_parts.insert(layer, (buf, [false; 2]));
                         }
+                        let entry = gate_up_parts.get_mut(&layer).expect("gate/up entry");
+                        ensure!(!entry.1[part_idx], "duplicate {name}");
+                        upload_packed_nz(
+                            &entry.0,
+                            part_idx * i_blocks,
+                            t.data(),
+                            i,
+                            h,
+                            &mut stage,
+                        )?;
+                        entry.1[part_idx] = true;
                         continue;
                     }
-                    weights.insert(
-                        name.to_string(),
-                        Arc::new(
-                            device
-                                .from_bytes(&data)
-                                .with_context(|| format!("upload {name}"))?,
-                        ),
-                    );
+                    let buffer = if name == "lm_head.weight" {
+                        let buf = alloc_nz_weight(&device, c.decodable_vocab, h)?;
+                        upload_packed_nz(&buf, 0, t.data(), c.decodable_vocab, h, &mut stage)?;
+                        buf
+                    } else if is_linear(name) {
+                        let buf = alloc_nz_weight(&device, shape[0], shape[1])?;
+                        upload_packed_nz(&buf, 0, t.data(), shape[0], shape[1], &mut stage)?;
+                        buf
+                    } else {
+                        if name == "model.embed_tokens.weight" && c.tie_word_embeddings {
+                            let buf = alloc_nz_weight(&device, c.decodable_vocab, h)?;
+                            upload_packed_nz(&buf, 0, t.data(), c.decodable_vocab, h, &mut stage)?;
+                            tied_head = Some(buf);
+                        }
+                        device.from_bytes(t.data())?
+                    };
+                    weights.insert(name.to_string(), Arc::new(buffer));
                 }
             }
             // Drain pairs completed by this shard before reading the next one.
             fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
             fuse_ready_qkv(&mut weights, &mut qkv_parts)?;
+            // The shard is fully consumed: drop its page-cache pages so a
+            // 32 GiB pod can stream multi-GB checkpoints without reclaim churn.
+            unsafe {
+                let _ = map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+            }
         }
         for name in specs.keys() {
             if name.ends_with(".mlp.gate_proj.weight")
@@ -526,15 +574,7 @@ impl Model {
         }
         let embedding = weights.remove("model.embed_tokens.weight").unwrap();
         let head = if c.tie_word_embeddings {
-            Arc::new(
-                device
-                    .from_bytes(
-                        tied_head
-                            .as_deref()
-                            .context("missing tied embedding head")?,
-                    )
-                    .context("upload tied head")?,
-            )
+            Arc::new(tied_head.context("missing tied embedding head")?)
         } else {
             weights.remove("lm_head.weight").unwrap()
         };

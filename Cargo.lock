@@ -3565,6 +3565,7 @@ dependencies = [
  "log",
  "memmap2",
  "pegainfer-frontend",
+ "rayon",
  "safetensors",
  "serde",
  "serde_json",
