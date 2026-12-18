@@ -411,7 +411,6 @@ impl Model {
         let mut tied_head: Option<Buffer<bf16>> = None;
         let mut stage: Vec<u8> = Vec::new();
         let kpad_h = h.div_ceil(16) * 16;
-        let block_bytes_h = kpad_h * 16 * 2;
         let i_blocks = i / 16;
         let q_blocks = q_dim / 16;
         let k_blocks = k_dim / 16;
@@ -477,14 +476,13 @@ impl Model {
                             .nth(2)
                             .and_then(|value| value.parse::<usize>().ok())
                             .context("qkv layer index")?;
-                        let (part_idx, out_dim, start_block, part_blocks) =
-                            if name.ends_with("q_proj.weight") {
-                                (0usize, q_dim, 0usize, q_blocks)
-                            } else if name.ends_with("k_proj.weight") {
-                                (1, k_dim, q_blocks, k_blocks)
-                            } else {
-                                (2, k_dim, q_blocks + k_blocks, k_blocks)
-                            };
+                        let (part_idx, out_dim, start_block) = if name.ends_with("q_proj.weight") {
+                            (0usize, q_dim, 0usize)
+                        } else if name.ends_with("k_proj.weight") {
+                            (1, k_dim, q_blocks)
+                        } else {
+                            (2, k_dim, q_blocks + k_blocks)
+                        };
                         if !qkv_parts.contains_key(&layer) {
                             let total_blocks = q_blocks + 2 * k_blocks;
                             let buf = device.alloc::<bf16>(total_blocks * kpad_h * 16)?;
@@ -620,7 +618,7 @@ impl Model {
             gate_up: device.alloc(max_rows * 2 * i)?,
             activation: device.alloc(max_rows * i)?,
             selected: device.alloc(max_rows * h)?,
-            logits: device.alloc(options.slots * c.decodable_vocab)?,
+            logits: device.alloc(max_rows * c.decodable_vocab)?,
             predictions: device.alloc(max_rows)?,
         };
         let rope_cache = rope_cache_table(&device, options.max_context, c.head_dim, c.rope_theta)?;
@@ -966,8 +964,8 @@ impl Model {
             "invalid output row selection"
         );
         ensure!(
-            outputs.len() <= self.options.slots,
-            "output row count exceeds slot capacity"
+            outputs.len() <= self.options.chunk_size.max(self.options.slots),
+            "output row count exceeds row capacity"
         );
         let mut next = self.lengths.clone();
         for t in input {
