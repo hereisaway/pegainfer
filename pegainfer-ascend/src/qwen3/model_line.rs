@@ -24,8 +24,8 @@ struct AscendArgs {
     /// Number of simultaneous requests; each owns a fixed KV reservation.
     #[arg(long, default_value_t = 4)]
     ascend_slots: usize,
-    /// Maximum rows per eager prefill/decode step.
-    #[arg(long, default_value_t = 512)]
+    /// Maximum rows per eager prefill/decode step (mask limit 2048).
+    #[arg(long, default_value_t = 2048)]
     ascend_chunk_size: usize,
     /// Maximum prefill rows in a step that also carries decode rows.
     #[arg(long, default_value_t = 128)]
