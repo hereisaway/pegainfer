@@ -728,6 +728,7 @@ impl Model {
         &mut self,
         rows: usize,
         outputs_len: usize,
+        identity_selection: bool,
         host_slots: &[i32],
         host_positions: &[i32],
         temps: &mut Vec<usize>,
@@ -759,6 +760,17 @@ impl Model {
             h,
             c.vocab_size,
         )?;
+        // Gather per-row cos/sin (cos rows then sin rows) once per forward:
+        // the positions are identical for every layer.
+        ops::embedding(
+            d,
+            &rope_table,
+            &s.rope_idx,
+            &mut s.cos_sin_rows,
+            2 * rows,
+            dim,
+            2 * context,
+        )?;
         for (idx, layer) in self.layers.iter_mut().enumerate() {
             let step = || -> Result<()> {
                 // The MLP residual of the previous layer is still in
@@ -788,17 +800,6 @@ impl Model {
                     )?;
                 }
                 ops::gemm_nz(d, &layer.qkv, &s.norm, &mut s.qkv, rows, nqkv_dim, h)?;
-                // Gather per-row cos/sin (cos rows then sin rows) from the
-                // combined rotary table.
-                ops::embedding(
-                    d,
-                    &rope_table,
-                    &s.rope_idx,
-                    &mut s.cos_sin_rows,
-                    2 * rows,
-                    dim,
-                    2 * context,
-                )?;
                 ops::qkv_rms_norm_rope_cache(
                     d,
                     &s.qkv,
@@ -923,24 +924,36 @@ impl Model {
             h,
             c.rms_norm_eps,
         )?;
-        ops::embedding(
-            d,
-            &s.norm,
-            &s.selection,
-            &mut s.selected,
-            outputs_len,
-            h,
-            rows,
-        )?;
-        ops::gemm_nz(
-            d,
-            &self.head,
-            &s.selected,
-            &mut s.logits,
-            outputs_len,
-            c.decodable_vocab,
-            h,
-        )?;
+        if identity_selection {
+            ops::gemm_nz(
+                d,
+                &self.head,
+                &s.norm,
+                &mut s.logits,
+                outputs_len,
+                c.decodable_vocab,
+                h,
+            )?;
+        } else {
+            ops::embedding(
+                d,
+                &s.norm,
+                &s.selection,
+                &mut s.selected,
+                outputs_len,
+                h,
+                rows,
+            )?;
+            ops::gemm_nz(
+                d,
+                &self.head,
+                &s.selected,
+                &mut s.logits,
+                outputs_len,
+                c.decodable_vocab,
+                h,
+            )?;
+        }
         ops::top1(
             d,
             &s.logits,
@@ -1034,9 +1047,12 @@ impl Model {
         let host_slots = input.iter().map(|t| t.slot as i32).collect::<Vec<_>>();
         let host_positions = input.iter().map(|t| t.position as i32).collect::<Vec<_>>();
         let mut temps: Vec<usize> = Vec::new();
+        let identity_selection =
+            outputs.len() == rows && outputs.iter().enumerate().all(|(i, &r)| i == r);
         let result = self.run_layers(
             rows,
             outputs.len(),
+            identity_selection,
             &host_slots,
             &host_positions,
             &mut temps,
