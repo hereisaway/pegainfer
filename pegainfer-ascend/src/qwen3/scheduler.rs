@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use pegainfer_frontend::engine::FinishReason;
@@ -28,6 +29,18 @@ pub(super) trait Executor: Send {
     fn kv_geometry(&self) -> (usize, usize, usize);
     fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()>;
     fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()>;
+    /// Number of draft tokens proposed per verify step (0 = no speculative decoding).
+    fn spec_tokens(&self) -> usize {
+        0
+    }
+    /// Run one draft-model forward step (mirrors `forward`).
+    fn draft_forward(&mut self, _input: &[TokenInput], _outputs: &[usize]) -> Result<Vec<u32>> {
+        anyhow::bail!("no draft model configured")
+    }
+    /// Advance the draft model's KV over prefill rows that the target just ran.
+    fn mirror_prefill(&mut self, _input: &[TokenInput]) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Executor for Model {
@@ -54,6 +67,76 @@ impl Executor for Model {
     }
     fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
         Self::set_slot_position(self, slot, position)
+    }
+}
+pub(super) struct ExecutorModel {
+    target: Model,
+    draft: Option<Model>,
+    spec_tokens: usize,
+}
+impl ExecutorModel {
+    pub(super) fn new(target: Model, draft: Option<Model>, spec_tokens: usize) -> Self {
+        Self {
+            target,
+            draft,
+            spec_tokens,
+        }
+    }
+}
+impl Executor for ExecutorModel {
+    fn options(&self) -> ModelOptions {
+        self.target.options()
+    }
+    fn vocab_size(&self) -> usize {
+        self.target.vocab_size()
+    }
+    fn eos_ids(&self) -> &[u32] {
+        self.target.eos_ids()
+    }
+    fn reset_slot(&mut self, slot: usize) -> Result<()> {
+        self.target.reset_slot(slot)?;
+        if let Some(d) = self.draft.as_mut() {
+            d.reset_slot(slot)?;
+        }
+        Ok(())
+    }
+    fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
+        self.target.forward(input, outputs)
+    }
+    fn kv_geometry(&self) -> (usize, usize, usize) {
+        self.target.kv_geometry()
+    }
+    fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()> {
+        self.target.set_slot_blocks(slot, blocks)?;
+        if let Some(d) = self.draft.as_mut() {
+            d.set_slot_blocks(slot, blocks)?;
+        }
+        Ok(())
+    }
+    fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
+        self.target.set_slot_position(slot, position)?;
+        if let Some(d) = self.draft.as_mut() {
+            d.set_slot_position(slot, position)?;
+        }
+        Ok(())
+    }
+    fn spec_tokens(&self) -> usize {
+        if self.draft.is_some() {
+            self.spec_tokens
+        } else {
+            0
+        }
+    }
+    fn draft_forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
+        let d = self.draft.as_mut().context("no draft model configured")?;
+        d.forward(input, outputs)
+    }
+    fn mirror_prefill(&mut self, input: &[TokenInput]) -> Result<()> {
+        if let Some(d) = self.draft.as_mut() {
+            let outputs = [input.len() - 1];
+            d.forward(input, &outputs)?;
+        }
+        Ok(())
     }
 }
 struct Active {
@@ -83,6 +166,8 @@ struct Active {
     recompute_until: usize,
     /// Token positions whose KV has been written (prefix blocks count as written).
     kv_written: usize,
+    spec_proposed: usize,
+    spec_accepted: usize,
 }
 struct PrefixEntry {
     id: i32,
@@ -284,6 +369,375 @@ impl<M: Executor> AscendScheduler<M> {
             }
         }
     }
+    fn step_spec(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        let opts = self.model.options();
+        let cap = opts.chunk_size.max(opts.slots);
+        let spec_k = self.model.spec_tokens();
+        struct SpecPlan {
+            idx: usize,
+            slot: usize,
+            pos: usize,
+            k: usize,
+            last: u32,
+            drafts: Vec<u32>,
+            out_base: usize,
+        }
+        // Bound the per-step draft count so the verify rows fit the row capacity.
+        let eligible_count = self
+            .active
+            .iter()
+            .filter(|a| {
+                a.armed && a.recompute_until == 0 && a.cursor == a.request.prompt_tokens.len()
+            })
+            .count();
+        let max_k_allowed = if eligible_count == 0 {
+            0
+        } else {
+            spec_k.min(cap / eligible_count - 1)
+        };
+        let mut plans: Vec<SpecPlan> = Vec::new();
+        for idx in 0..self.active.len() {
+            let (eligible, slot, pos, last, remaining) = {
+                let a = &self.active[idx];
+                let eligible =
+                    a.armed && a.recompute_until == 0 && a.cursor == a.request.prompt_tokens.len();
+                let pos = a.cursor + a.generated.saturating_sub(1);
+                let remaining = a.request.max_tokens.saturating_sub(a.generated);
+                (eligible, a.slot, pos, a.last, remaining)
+            };
+            if !eligible || remaining == 0 {
+                continue;
+            }
+            let mut k = max_k_allowed
+                .min(remaining.saturating_sub(1))
+                .min(opts.max_context.saturating_sub(1 + pos));
+            let mut want = pos / self.block_size + 1;
+            if k > 0 {
+                want = (pos + k) / self.block_size + 1;
+            }
+            if want > self.blocks_per_slot {
+                k = 0;
+                want = pos / self.block_size + 1;
+            }
+            if self.active[idx].blocks.len() < want && !self.ensure_request_blocks(idx, want) {
+                continue;
+            }
+            plans.push(SpecPlan {
+                idx,
+                slot,
+                pos,
+                k,
+                last,
+                drafts: Vec::with_capacity(k),
+                out_base: 0,
+            });
+        }
+        // Draft proposal: K batched draft forwards (no trailing sync forward;
+        // plans that accept all K drafts get a sync forward after verify).
+        let max_k = plans.iter().map(|p| p.k).max().unwrap_or(0);
+        for t in 0..max_k {
+            let mut rows = Vec::new();
+            let mut row_plans = Vec::new();
+            for (pi, p) in plans.iter().enumerate() {
+                if p.k <= t {
+                    continue;
+                }
+                let token = if t == 0 { p.last } else { p.drafts[t - 1] };
+                rows.push(TokenInput {
+                    token,
+                    slot: p.slot,
+                    position: p.pos + t,
+                });
+                row_plans.push(pi);
+            }
+            if rows.is_empty() {
+                break;
+            }
+            let outputs: Vec<usize> = (0..rows.len()).collect();
+            let toks = self.model.draft_forward(&rows, &outputs)?;
+            for (&pi, tok) in row_plans.iter().zip(toks) {
+                plans[pi].drafts.push(tok);
+            }
+        }
+        // Target verify rows (k+1 consecutive positions per plan).
+        let mut input: Vec<TokenInput> = Vec::new();
+        let mut outputs: Vec<usize> = Vec::new();
+        for p in plans.iter_mut() {
+            p.out_base = outputs.len();
+            for r in 0..=p.k {
+                let token = if r == 0 { p.last } else { p.drafts[r - 1] };
+                input.push(TokenInput {
+                    token,
+                    slot: p.slot,
+                    position: p.pos + r,
+                });
+                outputs.push(input.len() - 1);
+            }
+        }
+        let decode_rows = input.len();
+        let prefill_cap = if decode_rows == 0 {
+            opts.chunk_size
+        } else {
+            opts.prefill_budget.min(opts.chunk_size)
+        };
+        let mut prefill_left = cap.saturating_sub(input.len()).min(prefill_cap);
+        let prefill_end_of = |a: &Active| -> usize {
+            if a.recompute_until > 0 {
+                a.recompute_until
+            } else {
+                a.request.prompt_tokens.len()
+            }
+        };
+        let prefills = self
+            .active
+            .iter()
+            .filter(|a| a.armed && a.cursor < prefill_end_of(a))
+            .count();
+        let share = prefill_left.checked_div(prefills).unwrap_or(0);
+        let mut prefill_rows: Vec<TokenInput> = Vec::new();
+        let mut prefill_outputs: Vec<(usize, usize)> = Vec::new();
+        let mut prefill_counts = vec![0usize; self.active.len()];
+        for (idx, a) in self.active.iter_mut().enumerate() {
+            if !a.armed {
+                continue;
+            }
+            let prefill_end = prefill_end_of(a);
+            if a.cursor >= prefill_end {
+                continue;
+            }
+            let prompt_len = a.request.prompt_tokens.len();
+            let take = share.max(1).min(prefill_end - a.cursor).min(prefill_left);
+            prefill_left -= take;
+            for pos in a.cursor..a.cursor + take {
+                let token = if pos < prompt_len {
+                    a.request.prompt_tokens[pos]
+                } else {
+                    a.generated_tokens[pos - prompt_len]
+                };
+                let row = TokenInput {
+                    token,
+                    slot: a.slot,
+                    position: pos,
+                };
+                input.push(row);
+                prefill_rows.push(row);
+            }
+            prefill_counts[idx] = take;
+            a.cursor += take;
+            if take > 0 && a.cursor == prefill_end {
+                if a.recompute_until > 0 {
+                    let had_generated = a.generated > 0;
+                    a.recompute_until = 0;
+                    a.cursor = prompt_len;
+                    if !had_generated {
+                        outputs.push(input.len() - 1);
+                        prefill_outputs.push((outputs.len() - 1, idx));
+                    }
+                } else {
+                    outputs.push(input.len() - 1);
+                    prefill_outputs.push((outputs.len() - 1, idx));
+                }
+            }
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        let scoring = if outputs.is_empty() {
+            vec![input.len() - 1]
+        } else {
+            outputs.clone()
+        };
+        let tokens = self.model.forward(&input, &scoring)?;
+        if !prefill_rows.is_empty() {
+            self.model.mirror_prefill(&prefill_rows)?;
+        }
+        for idx in 0..self.active.len() {
+            self.active[idx].kv_written += prefill_counts[idx];
+        }
+        let mut finished = vec![false; self.active.len()];
+        if !outputs.is_empty() {
+            // Accept/reject per plan, then sync the draft KV for plans that
+            // accepted every draft (their last draft token has not been written
+            // into the draft KV yet).
+            let mut accepted_counts = vec![0usize; plans.len()];
+            let mut sync_rows: Vec<TokenInput> = Vec::new();
+            for (pi, p) in plans.iter().enumerate() {
+                let a_idx = p.idx;
+                let id = self.active[a_idx].id;
+                if ledger.is_aborted(id) {
+                    continue;
+                }
+                let preds = &tokens[p.out_base..p.out_base + p.k + 1];
+                let mut accepted = 0usize;
+                while accepted < p.k && preds[accepted] == p.drafts[accepted] {
+                    accepted += 1;
+                }
+                accepted_counts[pi] = accepted;
+                if accepted == p.k {
+                    let token = if p.k == 0 { p.last } else { p.drafts[p.k - 1] };
+                    sync_rows.push(TokenInput {
+                        token,
+                        slot: p.slot,
+                        position: p.pos + p.k,
+                    });
+                }
+            }
+            if !sync_rows.is_empty() {
+                let sync_outputs: Vec<usize> = (0..sync_rows.len()).collect();
+                self.model.draft_forward(&sync_rows, &sync_outputs)?;
+            }
+            for (pi, p) in plans.iter().enumerate() {
+                let a_idx = p.idx;
+                if finished[a_idx] {
+                    continue;
+                }
+                let id = self.active[a_idx].id;
+                if ledger.is_aborted(id) {
+                    ledger.retire(id);
+                    finished[a_idx] = true;
+                    continue;
+                }
+                let preds = &tokens[p.out_base..p.out_base + p.k + 1];
+                let accepted = accepted_counts[pi];
+                let new_pos = p.pos + accepted + 1;
+                self.model.set_slot_position(p.slot, new_pos)?;
+                self.active[a_idx].spec_proposed += p.k;
+                self.active[a_idx].spec_accepted += accepted;
+                let mut emitted_count = 0usize;
+                {
+                    let a = &mut self.active[a_idx];
+                    let mut emitted: Vec<u32> = Vec::with_capacity(accepted + 1);
+                    emitted.extend_from_slice(&p.drafts[..accepted]);
+                    emitted.push(preds[accepted]);
+                    for tok in emitted {
+                        if ledger.is_aborted(a.id) {
+                            ledger.retire(a.id);
+                            finished[a_idx] = true;
+                            break;
+                        }
+                        a.last = tok;
+                        a.generated += 1;
+                        a.generated_tokens.push(tok);
+                        ledger.push_tokens(a.id, &[tok], &[]);
+                        emitted_count += 1;
+                        let stop = a
+                            .request
+                            .stop_policy
+                            .classify(tok, |id| self.model.eos_ids().contains(&id));
+                        if let Some(cause) = stop {
+                            ledger.finish_with_cause(a.id, FinishReason::Stop, Some(cause));
+                            finished[a_idx] = true;
+                            break;
+                        }
+                        if a.generated >= a.request.max_tokens {
+                            ledger.finish(a.id, FinishReason::Length);
+                            finished[a_idx] = true;
+                            break;
+                        }
+                    }
+                }
+                self.active[a_idx].kv_written += emitted_count;
+            }
+            for &(out_pos, a_idx) in &prefill_outputs {
+                if finished[a_idx] {
+                    continue;
+                }
+                let token = tokens[out_pos];
+                let a = &mut self.active[a_idx];
+                if ledger.is_aborted(a.id) {
+                    ledger.retire(a.id);
+                    finished[a_idx] = true;
+                    continue;
+                }
+                a.last = token;
+                a.generated += 1;
+                a.generated_tokens.push(token);
+                ledger.push_tokens(a.id, &[token], &[]);
+                let stop = a
+                    .request
+                    .stop_policy
+                    .classify(token, |id| self.model.eos_ids().contains(&id));
+                if let Some(cause) = stop {
+                    ledger.finish_with_cause(a.id, FinishReason::Stop, Some(cause));
+                    finished[a_idx] = true;
+                } else if a.generated >= a.request.max_tokens {
+                    ledger.finish(a.id, FinishReason::Length);
+                    finished[a_idx] = true;
+                }
+            }
+        }
+        if self.prefix_enabled {
+            let bs = self.block_size;
+            for idx in 0..self.active.len() {
+                let a = &mut self.active[idx];
+                let prompt_len = a.request.prompt_tokens.len();
+                let done = a.kv_written / bs;
+                while a.chain.len() < done {
+                    let i = a.chain.len();
+                    let start = i * bs;
+                    let mut tokens = Vec::with_capacity(bs);
+                    for p in start..start + bs {
+                        if p < prompt_len {
+                            tokens.push(a.request.prompt_tokens[p]);
+                        } else {
+                            tokens
+                                .push(a.generated_tokens.get(p - prompt_len).copied().unwrap_or(0));
+                        }
+                    }
+                    let parent = a.chain.last().copied().unwrap_or(0);
+                    let h = block_hash(parent, &tokens);
+                    a.chain.push(h);
+                }
+                for i in a.matched_blocks..done.min(a.blocks.len()) {
+                    if a.hashes[i].is_some() || a.skipped[i] {
+                        continue;
+                    }
+                    let h = a.chain[i];
+                    if self.prefix_entries.contains_key(&h) {
+                        a.skipped[i] = true;
+                        continue;
+                    }
+                    let bid = a.blocks[i];
+                    self.tick += 1;
+                    self.prefix_entries.insert(
+                        h,
+                        PrefixEntry {
+                            id: bid,
+                            refs: 1,
+                            tick: self.tick,
+                        },
+                    );
+                    a.hashes[i] = Some(h);
+                }
+            }
+        }
+        let mut keep = Vec::new();
+        for (idx, a) in self.active.drain(..).enumerate() {
+            if finished[idx] {
+                if a.spec_proposed > 0 {
+                    log::info!(
+                        "spec decode: proposed={} accepted={} ({:.1}%)",
+                        a.spec_proposed,
+                        a.spec_accepted,
+                        100.0 * a.spec_accepted as f64 / a.spec_proposed as f64
+                    );
+                }
+                self.model.reset_slot(a.slot)?;
+                self.free.push(a.slot);
+                Self::release_blocks(
+                    &mut self.prefix_entries,
+                    &mut self.free_blocks,
+                    &mut self.evictor,
+                    &mut self.tick,
+                    &a,
+                );
+            } else {
+                keep.push(a);
+            }
+        }
+        self.active = keep;
+        Ok(())
+    }
     fn unsupported(&self, r: &Request) -> Option<String> {
         if !r.params.is_greedy() {
             return Some("Ascend first release supports greedy sampling (temperature=0)".into());
@@ -472,11 +926,16 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
                 armed: true,
                 recompute_until: 0,
                 kv_written: matched_tokens,
+                spec_proposed: 0,
+                spec_accepted: 0,
             });
         }
         self.waiting = waiting;
         if self.active.is_empty() {
             return Ok(());
+        }
+        if self.model.spec_tokens() > 0 {
+            return self.step_spec(ledger);
         }
         let opts = self.model.options();
         let cap = opts.chunk_size.max(opts.slots);
@@ -683,6 +1142,8 @@ impl<M: Executor> Scheduler for AscendScheduler<M> {
 mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1402,5 +1863,149 @@ mod tests {
         drop(handle);
         join.join().unwrap();
         assert_eq!((a_tokens, b_tokens, c_tokens), (50, 5, 1));
+    }
+
+    struct SpecTestExecutor {
+        options: ModelOptions,
+        spec: usize,
+        target_len: Vec<usize>,
+        draft_len: Vec<usize>,
+        draft_calls: Arc<AtomicUsize>,
+    }
+    impl SpecTestExecutor {
+        fn pred(slot: usize, pos: usize) -> u32 {
+            (((slot * 37 + (pos + 1) * 13 + 5) % 90) + 1) as u32
+        }
+        fn draft_pred(slot: usize, pos: usize) -> u32 {
+            let p = Self::pred(slot, pos);
+            if (slot + pos) % 7 == 0 {
+                (p % 90) + 1
+            } else {
+                p
+            }
+        }
+    }
+    impl Executor for SpecTestExecutor {
+        fn options(&self) -> ModelOptions {
+            self.options
+        }
+        fn vocab_size(&self) -> usize {
+            128
+        }
+        fn eos_ids(&self) -> &[u32] {
+            &[99]
+        }
+        fn reset_slot(&mut self, slot: usize) -> Result<()> {
+            self.target_len[slot] = 0;
+            self.draft_len[slot] = 0;
+            Ok(())
+        }
+        fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
+            assert!(!input.is_empty());
+            for t in input {
+                assert_eq!(t.position, self.target_len[t.slot], "target noncontiguous");
+                assert!(t.position < self.options.max_context);
+                self.target_len[t.slot] += 1;
+            }
+            Ok(outputs
+                .iter()
+                .map(|&r| Self::pred(input[r].slot, input[r].position))
+                .collect())
+        }
+        fn kv_geometry(&self) -> (usize, usize, usize) {
+            let (bs, bps, _) = crate::qwen3::model::kv_layout(self.options.max_context);
+            (bs, bps, self.options.kv_blocks)
+        }
+        fn set_slot_blocks(&mut self, _slot: usize, _blocks: &[i32]) -> Result<()> {
+            Ok(())
+        }
+        fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
+            assert!(position < self.options.max_context);
+            self.target_len[slot] = position;
+            self.draft_len[slot] = position;
+            Ok(())
+        }
+        fn spec_tokens(&self) -> usize {
+            self.spec
+        }
+        fn draft_forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
+            assert!(!input.is_empty());
+            self.draft_calls.fetch_add(1, Ordering::Relaxed);
+            for t in input {
+                assert_eq!(t.position, self.draft_len[t.slot], "draft noncontiguous");
+                assert!(t.position < self.options.max_context);
+                self.draft_len[t.slot] += 1;
+            }
+            Ok(outputs
+                .iter()
+                .map(|&r| Self::draft_pred(input[r].slot, input[r].position))
+                .collect())
+        }
+        fn mirror_prefill(&mut self, input: &[TokenInput]) -> Result<()> {
+            self.draft_calls.fetch_add(1, Ordering::Relaxed);
+            for t in input {
+                assert_eq!(
+                    t.position, self.draft_len[t.slot],
+                    "draft prefill noncontiguous"
+                );
+                assert!(t.position < self.options.max_context);
+                self.draft_len[t.slot] += 1;
+            }
+            Ok(())
+        }
+    }
+    fn run_spec_case(spec: usize) -> (Vec<Vec<u32>>, usize) {
+        let (_, bps, _) = crate::qwen3::model::kv_layout(64);
+        let options = ModelOptions {
+            slots: 2,
+            kv_blocks: 2 * bps,
+            chunk_size: 8,
+            prefill_budget: 8,
+            max_context: 64,
+            prefix_cache: false,
+            device: 0,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model = SpecTestExecutor {
+            options,
+            spec,
+            target_len: vec![0; 2],
+            draft_len: vec![0; 2],
+            draft_calls: calls.clone(),
+        };
+        let (mut handle, backend) = scheduler_pair();
+        let mut steps = handle.take_steps().unwrap();
+        let ids = [
+            handle.submit(request_with(vec![3; 20], 30)).id(),
+            handle.submit(request_with(vec![7; 13], 25)).id(),
+        ];
+        let join = std::thread::spawn(move || drive(AscendScheduler::new(model), backend));
+        let mut out: Vec<Vec<u32>> = vec![Vec::new(), Vec::new()];
+        let mut finished = 0;
+        while finished < 2 {
+            for update in receive(&mut steps).updates {
+                for (i, id) in ids.iter().enumerate() {
+                    if update.id == *id {
+                        out[i].extend_from_slice(&update.tokens);
+                    }
+                }
+                if update.terminal.is_some() {
+                    finished += 1;
+                }
+            }
+        }
+        drop(handle);
+        join.join().unwrap();
+        (out, calls.load(Ordering::Relaxed))
+    }
+    #[test]
+    fn speculative_decode_matches_greedy_and_rolls_back_kv() {
+        let (base, base_calls) = run_spec_case(0);
+        let (spec, spec_calls) = run_spec_case(3);
+        assert_eq!(base_calls, 0);
+        assert!(spec_calls > 0);
+        assert_eq!(base[0].len(), 30);
+        assert_eq!(base[1].len(), 25);
+        assert_eq!(spec, base, "speculative greedy must match baseline tokens");
     }
 }
