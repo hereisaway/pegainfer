@@ -337,7 +337,6 @@ struct DFlashScratch {
     selected: Buffer<bf16>,
     pos_i64: Buffer<i64>,
     pos_i32: Buffer<i32>,
-    idx_i32: Buffer<i32>,
     proj_a: Buffer<bf16>,
     proj_b: Buffer<bf16>,
     proj_tmp: Buffer<bf16>,
@@ -389,7 +388,6 @@ impl DFlashScratch {
             selected: device.alloc(max_rows * h)?,
             pos_i64: device.alloc(max_pos)?,
             pos_i32: device.alloc(max_pos)?,
-            idx_i32: device.alloc(max_pos)?,
             proj_a: device.alloc(max_mat_rows * h)?,
             proj_b: device.alloc(max_mat_rows * h)?,
             proj_tmp: device.alloc(max_mat_rows * h)?,
@@ -800,7 +798,6 @@ impl DFlashDraft {
         s.ids.write(&ids_h)?;
         s.pos_i64.write(&pos64)?;
         s.pos_i32.write(&pos32)?;
-        s.idx_i32.write(&idx32)?;
         target.embed_into(&s.ids, &mut s.hidden, rows)?;
         for layer in layers.iter_mut() {
             ops::norm(
@@ -845,7 +842,7 @@ impl DFlashDraft {
                 &s.v,
                 &mut layer.k_cache,
                 &mut layer.v_cache,
-                &s.idx_i32,
+                &idx32,
                 rows,
                 nkv,
                 dim,
@@ -983,7 +980,6 @@ impl DFlashDraft {
         let s = &mut self.scratch;
         s.pos_i64.write(&pos64)?;
         s.pos_i32.write(&pos32)?;
-        s.idx_i32.write(&idx32)?;
         let cap0 = target.captured_layer(0)?;
         ops::gemm_nz(&device, &self.fc[0], cap0, &mut s.proj_a, rows, h, h)?;
         for i in 1..ncap {
@@ -1034,7 +1030,7 @@ impl DFlashDraft {
                 &s.mv,
                 &mut layer.k_cache,
                 &mut layer.v_cache,
-                &s.idx_i32,
+                &idx32,
                 rows,
                 nkv,
                 dim,
@@ -1043,7 +1039,7 @@ impl DFlashDraft {
             )?;
         }
         // Materialize reads target capture buffers and shared scratch
-        // (`pos_i64`/`idx_i32`) that the next forward/proposal overwrites;
+        // (`pos_i64`) that the next forward/proposal overwrites;
         // synchronize before returning so those async ops cannot race them.
         device.flush_deferred()?;
         for t in input {

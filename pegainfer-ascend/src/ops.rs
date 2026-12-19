@@ -899,7 +899,7 @@ pub fn cache_flat(
     v: &Buffer<bf16>,
     keys: &mut Buffer<bf16>,
     values: &mut Buffer<bf16>,
-    indices: &Buffer<i32>,
+    idx: &[i32],
     rows: usize,
     kv_heads: usize,
     dim: usize,
@@ -913,69 +913,51 @@ pub fn cache_flat(
     }
     check(d, keys, cache)?;
     check(d, values, cache)?;
-    check(d, indices, rows)?;
+    ensure!(idx.len() == rows, "cache_flat index length mismatch");
+    let kv_dim = kv_heads * dim;
+    let total_rows = capacity * context;
+    let elem = std::mem::size_of::<bf16>();
+    let kp = k.as_ptr().cast::<u8>();
+    let vp = v.as_ptr().cast::<u8>();
+    let kd = keys.as_mut_ptr().cast::<u8>();
+    let vd = values.as_mut_ptr().cast::<u8>();
     d.run(|stream| {
-        let mut t = Tensors::new();
-        let kc = t.mk(
-            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
-            sys::ACL_BF16,
-            keys.as_mut_ptr().cast(),
-            "cache_flat k",
-        )?;
-        let vc = t.mk(
-            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
-            sys::ACL_BF16,
-            values.as_mut_ptr().cast(),
-            "cache_flat v",
-        )?;
-        let src_k = t.mk(
-            &[rows as i64, kv_heads as i64, dim as i64],
-            sys::ACL_BF16,
-            k.as_ptr().cast_mut().cast(),
-            "cache_flat src k",
-        )?;
-        let src_v = t.mk(
-            &[rows as i64, kv_heads as i64, dim as i64],
-            sys::ACL_BF16,
-            v.as_ptr().cast_mut().cast(),
-            "cache_flat src v",
-        )?;
-        let index = t.mk(
-            &[rows as i64],
-            sys::ACL_INT32,
-            indices.as_ptr().cast_mut().cast(),
-            "cache_flat index",
-        )?;
-        let kc_out = t.mk(
-            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
-            sys::ACL_BF16,
-            keys.as_mut_ptr().cast(),
-            "cache_flat k out",
-        )?;
-        let vc_out = t.mk(
-            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
-            sys::ACL_BF16,
-            values.as_mut_ptr().cast(),
-            "cache_flat v out",
-        )?;
-        let r1 = run_oneshot(
-            d,
-            stream,
-            |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(kc, 0, index, src_k, kc_out, ws, ex),
-            |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
-        );
-        let r2 = if r1.is_ok() {
-            run_oneshot(
-                d,
-                stream,
-                |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(vc, 0, index, src_v, vc_out, ws, ex),
-                |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
-            )
-        } else {
-            r1
-        };
-        d.defer_tensors(t.release());
-        r2
+        let mut t = 0usize;
+        while t < rows {
+            let start = idx[t];
+            ensure!(start >= 0, "cache_flat negative index");
+            let start = start as usize;
+            let mut len = 1usize;
+            while t + len < rows && idx[t + len] as usize == start + len {
+                len += 1;
+            }
+            ensure!(
+                start + len <= total_rows,
+                "cache_flat index {} out of range {}",
+                start + len,
+                total_rows
+            );
+            let src_off = t * kv_dim * elem;
+            let dst_off = start * kv_dim * elem;
+            let nbytes = len * kv_dim * elem;
+            for (src, dst) in [
+                (kp as *const u8, kd as *mut u8),
+                (vp as *const u8, vd as *mut u8),
+            ] {
+                let s = unsafe { src.add(src_off) };
+                let dd = unsafe { dst.add(dst_off) };
+                crate::device::check(sys::aclrtMemcpyAsync(
+                    dd.cast(),
+                    nbytes,
+                    s.cast(),
+                    nbytes,
+                    sys::ACL_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                ))?;
+            }
+            t += len;
+        }
+        Ok(())
     })
 }
 
