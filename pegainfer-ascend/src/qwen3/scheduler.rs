@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
-use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use pegainfer_frontend::engine::FinishReason;
@@ -13,6 +12,7 @@ use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
 use pegainfer_frontend::engine::SchedulerMetrics;
 
+use super::DFlashDraft;
 use super::Model;
 use super::ModelOptions;
 use super::TokenInput;
@@ -39,6 +39,25 @@ pub(super) trait Executor: Send {
     }
     /// Advance the draft model's KV over prefill rows that the target just ran.
     fn mirror_prefill(&mut self, _input: &[TokenInput]) -> Result<()> {
+        Ok(())
+    }
+    /// Whether the draft model proposes a whole block in one forward (DFlash)
+    /// instead of autoregressive per-token draft forwards.
+    fn block_draft(&self) -> bool {
+        false
+    }
+    /// One block-draft proposal round: one seed (slot/position/current token)
+    /// per active request, returning per-seed candidate tokens.
+    fn draft_block(
+        &mut self,
+        _seeds: &[TokenInput],
+        _max_drafts: usize,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        Ok(None)
+    }
+    /// Materialize target-captured hidden states into the draft context KV
+    /// after a target forward (DFlash only).
+    fn after_target_forward(&mut self, _input: &[TokenInput]) -> Result<()> {
         Ok(())
     }
 }
@@ -69,13 +88,17 @@ impl Executor for Model {
         Self::set_slot_position(self, slot, position)
     }
 }
+pub(super) enum DraftModel {
+    Auto(Model),
+    DFlash(DFlashDraft),
+}
 pub(super) struct ExecutorModel {
     target: Model,
-    draft: Option<Model>,
+    draft: Option<DraftModel>,
     spec_tokens: usize,
 }
 impl ExecutorModel {
-    pub(super) fn new(target: Model, draft: Option<Model>, spec_tokens: usize) -> Self {
+    pub(super) fn new(target: Model, draft: Option<DraftModel>, spec_tokens: usize) -> Self {
         Self {
             target,
             draft,
@@ -95,12 +118,17 @@ impl Executor for ExecutorModel {
     }
     fn reset_slot(&mut self, slot: usize) -> Result<()> {
         self.target.reset_slot(slot)?;
-        if let Some(d) = self.draft.as_mut() {
-            d.reset_slot(slot)?;
+        match self.draft.as_mut() {
+            Some(DraftModel::Auto(d)) => d.reset_slot(slot)?,
+            Some(DraftModel::DFlash(d)) => d.reset_slot(slot)?,
+            None => {}
         }
         Ok(())
     }
     fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
+        if let Some(DraftModel::DFlash(d)) = self.draft.as_mut() {
+            d.ensure_warmed()?;
+        }
         self.target.forward(input, outputs)
     }
     fn kv_geometry(&self) -> (usize, usize, usize) {
@@ -108,15 +136,17 @@ impl Executor for ExecutorModel {
     }
     fn set_slot_blocks(&mut self, slot: usize, blocks: &[i32]) -> Result<()> {
         self.target.set_slot_blocks(slot, blocks)?;
-        if let Some(d) = self.draft.as_mut() {
+        if let Some(DraftModel::Auto(d)) = self.draft.as_mut() {
             d.set_slot_blocks(slot, blocks)?;
         }
         Ok(())
     }
     fn set_slot_position(&mut self, slot: usize, position: usize) -> Result<()> {
         self.target.set_slot_position(slot, position)?;
-        if let Some(d) = self.draft.as_mut() {
-            d.set_slot_position(slot, position)?;
+        match self.draft.as_mut() {
+            Some(DraftModel::Auto(d)) => d.set_slot_position(slot, position)?,
+            Some(DraftModel::DFlash(d)) => d.set_slot_position(slot, position)?,
+            None => {}
         }
         Ok(())
     }
@@ -127,14 +157,42 @@ impl Executor for ExecutorModel {
             0
         }
     }
+    fn block_draft(&self) -> bool {
+        matches!(self.draft, Some(DraftModel::DFlash(_)))
+    }
     fn draft_forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
-        let d = self.draft.as_mut().context("no draft model configured")?;
-        d.forward(input, outputs)
+        match self.draft.as_mut() {
+            Some(DraftModel::Auto(d)) => d.forward(input, outputs),
+            Some(DraftModel::DFlash(_)) => {
+                anyhow::bail!("block draft model does not support autoregressive draft_forward")
+            }
+            None => anyhow::bail!("no draft model configured"),
+        }
+    }
+    fn draft_block(
+        &mut self,
+        seeds: &[TokenInput],
+        max_drafts: usize,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        match self.draft.as_mut() {
+            Some(DraftModel::DFlash(d)) => {
+                d.ensure_warmed()?;
+                Ok(Some(d.propose(&self.target, seeds, max_drafts)?))
+            }
+            _ => Ok(None),
+        }
     }
     fn mirror_prefill(&mut self, input: &[TokenInput]) -> Result<()> {
-        if let Some(d) = self.draft.as_mut() {
+        if let Some(DraftModel::Auto(d)) = self.draft.as_mut() {
             let outputs = [input.len() - 1];
             d.forward(input, &outputs)?;
+        }
+        Ok(())
+    }
+    fn after_target_forward(&mut self, input: &[TokenInput]) -> Result<()> {
+        if let Some(DraftModel::DFlash(d)) = self.draft.as_mut() {
+            d.ensure_warmed()?;
+            d.materialize_from_capture(&self.target, input)?;
         }
         Ok(())
     }
@@ -432,31 +490,66 @@ impl<M: Executor> AscendScheduler<M> {
                 out_base: 0,
             });
         }
-        // Draft proposal: K batched draft forwards (no trailing sync forward;
-        // plans that accept all K drafts get a sync forward after verify).
+        // Draft proposal: block drafters (DFlash) propose a whole block in one
+        // forward; autoregressive drafters run K batched draft forwards (no
+        // trailing sync forward; plans that accept all K drafts get a sync
+        // forward after verify).
         let max_k = plans.iter().map(|p| p.k).max().unwrap_or(0);
-        for t in 0..max_k {
-            let mut rows = Vec::new();
-            let mut row_plans = Vec::new();
-            for (pi, p) in plans.iter().enumerate() {
-                if p.k <= t {
-                    continue;
+        if max_k > 0 {
+            let seed_plans: Vec<usize> = plans
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.k > 0)
+                .map(|(i, _)| i)
+                .collect();
+            let seeds: Vec<TokenInput> = seed_plans
+                .iter()
+                .map(|&pi| {
+                    let p = &plans[pi];
+                    TokenInput {
+                        token: p.last,
+                        slot: p.slot,
+                        position: p.pos,
+                    }
+                })
+                .collect();
+            if let Some(block) = self.model.draft_block(&seeds, max_k)? {
+                ensure!(
+                    block.len() == seeds.len(),
+                    "block draft returned {} proposals for {} seeds",
+                    block.len(),
+                    seeds.len()
+                );
+                for (bi, &pi) in seed_plans.iter().enumerate() {
+                    let k = plans[pi].k.min(block[bi].len());
+                    plans[pi].k = k;
+                    plans[pi].drafts.extend_from_slice(&block[bi][..k]);
                 }
-                let token = if t == 0 { p.last } else { p.drafts[t - 1] };
-                rows.push(TokenInput {
-                    token,
-                    slot: p.slot,
-                    position: p.pos + t,
-                });
-                row_plans.push(pi);
-            }
-            if rows.is_empty() {
-                break;
-            }
-            let outputs: Vec<usize> = (0..rows.len()).collect();
-            let toks = self.model.draft_forward(&rows, &outputs)?;
-            for (&pi, tok) in row_plans.iter().zip(toks) {
-                plans[pi].drafts.push(tok);
+            } else {
+                for t in 0..max_k {
+                    let mut rows = Vec::new();
+                    let mut row_plans = Vec::new();
+                    for (pi, p) in plans.iter().enumerate() {
+                        if p.k <= t {
+                            continue;
+                        }
+                        let token = if t == 0 { p.last } else { p.drafts[t - 1] };
+                        rows.push(TokenInput {
+                            token,
+                            slot: p.slot,
+                            position: p.pos + t,
+                        });
+                        row_plans.push(pi);
+                    }
+                    if rows.is_empty() {
+                        break;
+                    }
+                    let outputs: Vec<usize> = (0..rows.len()).collect();
+                    let toks = self.model.draft_forward(&rows, &outputs)?;
+                    for (&pi, tok) in row_plans.iter().zip(toks) {
+                        plans[pi].drafts.push(tok);
+                    }
+                }
             }
         }
         // Target verify rows (k+1 consecutive positions per plan).
@@ -548,6 +641,7 @@ impl<M: Executor> AscendScheduler<M> {
             outputs.clone()
         };
         let tokens = self.model.forward(&input, &scoring)?;
+        self.model.after_target_forward(&input)?;
         if !prefill_rows.is_empty() {
             self.model.mirror_prefill(&prefill_rows)?;
         }
@@ -573,7 +667,7 @@ impl<M: Executor> AscendScheduler<M> {
                     accepted += 1;
                 }
                 accepted_counts[pi] = accepted;
-                if accepted == p.k {
+                if accepted == p.k && !self.model.block_draft() {
                     let token = if p.k == 0 { p.last } else { p.drafts[p.k - 1] };
                     sync_rows.push(TokenInput {
                         token,

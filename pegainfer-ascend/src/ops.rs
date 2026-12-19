@@ -124,15 +124,6 @@ impl Tensors {
     }
 }
 
-struct Scalar(*mut sys::aclScalar);
-impl Drop for Scalar {
-    fn drop(&mut self) {
-        {
-            sys::aclDestroyScalar(self.0);
-        }
-    }
-}
-
 /// Run a cached executor on an already-bound stream.
 fn run_cached(
     d: &Device,
@@ -504,9 +495,13 @@ pub fn add(
     check(d, b, n)?;
     check(d, out, n)?;
     ensure!(n > 0, "empty add");
-    let mut one = 1.0f32;
-    let alpha = Scalar(sys::aclCreateScalar((&raw mut one).cast(), sys::ACL_FLOAT));
-    ensure!(!alpha.0.is_null(), "aclCreateScalar returned null");
+    static ALPHA_ONE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let alpha = *ALPHA_ONE.get_or_init(|| {
+        let mut one = 1.0f32;
+        let raw = sys::aclCreateScalar((&raw mut one).cast(), sys::ACL_FLOAT);
+        assert!(!raw.is_null(), "aclCreateScalar returned null");
+        raw as usize
+    }) as *mut sys::aclScalar;
     let cache_key = key(
         "add",
         &[n as i64],
@@ -532,7 +527,7 @@ pub fn add(
                 crate::device::check(sys::aclnnAddGetWorkspaceSize(
                     ta.as_ptr(),
                     tb.as_ptr(),
-                    alpha.0,
+                    alpha,
                     to.as_ptr(),
                     &mut ws,
                     &mut ex,
@@ -894,6 +889,96 @@ pub fn cache(
     Ok(())
 }
 
+/// Append KV rows into a flat `[capacity * context, kv_heads, dim]` cache.
+/// `indices` holds `slot * context + position` per row, so one IndexCopy per
+/// K/V buffer writes rows across any number of slots.
+#[allow(clippy::too_many_arguments)]
+pub fn cache_flat(
+    d: &Device,
+    k: &Buffer<bf16>,
+    v: &Buffer<bf16>,
+    keys: &mut Buffer<bf16>,
+    values: &mut Buffer<bf16>,
+    indices: &Buffer<i32>,
+    rows: usize,
+    kv_heads: usize,
+    dim: usize,
+    context: usize,
+    capacity: usize,
+) -> Result<()> {
+    let n = dims(&[rows, kv_heads, dim])?;
+    let cache = dims(&[capacity, context, kv_heads, dim])?;
+    for b in [k, v] {
+        check(d, b, n)?;
+    }
+    check(d, keys, cache)?;
+    check(d, values, cache)?;
+    check(d, indices, rows)?;
+    d.run(|stream| {
+        let mut t = Tensors::new();
+        let kc = t.mk(
+            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            keys.as_mut_ptr().cast(),
+            "cache_flat k",
+        )?;
+        let vc = t.mk(
+            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            values.as_mut_ptr().cast(),
+            "cache_flat v",
+        )?;
+        let src_k = t.mk(
+            &[rows as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            k.as_ptr().cast_mut().cast(),
+            "cache_flat src k",
+        )?;
+        let src_v = t.mk(
+            &[rows as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            v.as_ptr().cast_mut().cast(),
+            "cache_flat src v",
+        )?;
+        let index = t.mk(
+            &[rows as i64],
+            sys::ACL_INT32,
+            indices.as_ptr().cast_mut().cast(),
+            "cache_flat index",
+        )?;
+        let kc_out = t.mk(
+            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            keys.as_mut_ptr().cast(),
+            "cache_flat k out",
+        )?;
+        let vc_out = t.mk(
+            &[(capacity * context) as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            values.as_mut_ptr().cast(),
+            "cache_flat v out",
+        )?;
+        let r1 = run_oneshot(
+            d,
+            stream,
+            |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(kc, 0, index, src_k, kc_out, ws, ex),
+            |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
+        );
+        let r2 = if r1.is_ok() {
+            run_oneshot(
+                d,
+                stream,
+                |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(vc, 0, index, src_v, vc_out, ws, ex),
+                |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
+            )
+        } else {
+            r1
+        };
+        d.defer_tensors(t.release());
+        r2
+    })
+}
+
 /// One row of decode-style IFA against its slot's KV prefix.
 #[allow(clippy::too_many_arguments)]
 fn ifa_row(
@@ -1180,6 +1265,112 @@ fn prefill_rows(
                     layout.as_ptr().cast_mut(),
                     s.kv_heads as i64,
                     3,
+                    1,
+                    to,
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, st| sys::aclnnPromptFlashAttentionV3(p, n, ex, st),
+        );
+        d.defer_tensors(t.release());
+        result
+    })
+}
+
+/// Non-causal full attention for one slot's draft block against its dense
+/// BSND KV cache (`[capacity, context, kv_heads, dim]`). Uses PFA V3
+/// sparseMode=0 with no mask: every query sees all `kv_len` keys.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_noncausal(
+    d: &Device,
+    q: &Buffer<bf16>,
+    keys: &Buffer<bf16>,
+    values: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    row_start: usize,
+    rows: usize,
+    slot: usize,
+    kv_len: usize,
+    total_rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    context: usize,
+    capacity: usize,
+) -> Result<()> {
+    let row_elems = heads * dim;
+    let slot_elems = context * kv_heads * dim;
+    ensure!(
+        rows > 0 && row_start + rows <= total_rows && kv_len > 0 && kv_len <= context,
+        "bad noncausal attention geometry"
+    );
+    ensure!(
+        slot < capacity && dim.is_multiple_of(16),
+        "bad noncausal attention slot/dim"
+    );
+    check(d, q, dims(&[total_rows, row_elems])?)?;
+    check(d, out, dims(&[total_rows, row_elems])?)?;
+    check(d, keys, dims(&[capacity, context, kv_heads, dim])?)?;
+    check(d, values, dims(&[capacity, context, kv_heads, dim])?)?;
+    let q_ptr = q.as_ptr() as usize + row_start * row_elems * 2;
+    let out_ptr = out.as_mut_ptr() as usize + row_start * row_elems * 2;
+    let keys_ptr = keys.as_ptr() as usize + slot * slot_elems * 2;
+    let values_ptr = values.as_ptr() as usize + slot * slot_elems * 2;
+    let scale = 1.0 / (dim as f64).sqrt();
+    let aq = d.int_array(rows as i64)? as *const sys::aclIntArray;
+    let akv = d.int_array(kv_len as i64)? as *const sys::aclIntArray;
+    d.run(|stream| {
+        let mut t = Tensors::new();
+        let tq = t.mk(
+            &[1, rows as i64, heads as i64, dim as i64],
+            sys::ACL_BF16,
+            q_ptr as *mut c_void,
+            "dflash q",
+        )?;
+        let tk = t.mk(
+            &[1, context as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            keys_ptr as *mut c_void,
+            "dflash k",
+        )?;
+        let tv = t.mk(
+            &[1, context as i64, kv_heads as i64, dim as i64],
+            sys::ACL_BF16,
+            values_ptr as *mut c_void,
+            "dflash v",
+        )?;
+        let to = t.mk(
+            &[1, rows as i64, heads as i64, dim as i64],
+            sys::ACL_BF16,
+            out_ptr as *mut c_void,
+            "dflash out",
+        )?;
+        let layout = c"BSND";
+        let result = run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                sys::aclnnPromptFlashAttentionV3GetWorkspaceSize(
+                    tq,
+                    tk,
+                    tv,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    aq,
+                    akv,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    heads as i64,
+                    scale,
+                    i64::from(i32::MAX),
+                    0,
+                    layout.as_ptr().cast_mut(),
+                    kv_heads as i64,
+                    0,
                     1,
                     to,
                     ws,
