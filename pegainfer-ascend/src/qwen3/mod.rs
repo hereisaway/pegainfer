@@ -3,9 +3,12 @@
 //! contract. KV capacity is reserved in fixed per-request slots; advanced
 //! CUDA-only capabilities are rejected.
 mod config;
+mod dflash;
 mod model;
 pub mod model_line;
 mod scheduler;
+pub(crate) use dflash::DFlashConfig;
+pub(crate) use dflash::DFlashDraft;
 pub use model::Model;
 pub use model::ModelOptions;
 pub use model::TokenInput;

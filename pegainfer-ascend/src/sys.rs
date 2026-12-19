@@ -23,6 +23,7 @@ pub(crate) const ACL_FORMAT_FRACTAL_NZ: u32 = 29;
 
 pub(crate) const ACL_MEMCPY_HOST_TO_DEVICE: u32 = 1;
 pub(crate) const ACL_MEMCPY_DEVICE_TO_HOST: u32 = 2;
+pub(crate) const ACL_MEMCPY_DEVICE_TO_DEVICE: u32 = 3;
 
 pub(crate) const ACL_MEM_MALLOC_HUGE_FIRST: u32 = 0;
 
@@ -69,6 +70,14 @@ unsafe extern "C" {
         src: *const c_void,
         count: usize,
         kind: u32,
+    ) -> aclError;
+    pub(crate) safe fn aclrtMemcpyAsync(
+        dst: *mut c_void,
+        dst_max: usize,
+        src: *const c_void,
+        count: usize,
+        kind: u32,
+        stream: *mut c_void,
     ) -> aclError;
     pub(crate) safe fn aclrtGetSocName() -> *const c_char;
 
