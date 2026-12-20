@@ -43,6 +43,8 @@ pub struct ModelOptions {
     pub prefill_budget: usize,
     /// Reuse cached full-block prompt prefixes across requests.
     pub prefix_cache: bool,
+    /// Cap on total verify rows per speculative step (0 = no cap).
+    pub spec_row_budget: usize,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TokenInput {

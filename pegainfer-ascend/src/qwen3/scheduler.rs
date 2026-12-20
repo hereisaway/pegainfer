@@ -451,7 +451,11 @@ impl<M: Executor> AscendScheduler<M> {
         let max_k_allowed = if eligible_count == 0 {
             0
         } else {
-            spec_k.min(cap / eligible_count - 1)
+            let mut m = spec_k.min(cap / eligible_count - 1);
+            if opts.spec_row_budget > 0 {
+                m = m.min((opts.spec_row_budget / eligible_count).saturating_sub(1));
+            }
+            m
         };
         let mut plans: Vec<SpecPlan> = Vec::new();
         for idx in 0..self.active.len() {
@@ -1357,6 +1361,7 @@ mod tests {
                     prefill_budget: 128,
                     max_context,
                     prefix_cache: false,
+                    spec_row_budget: 80,
                     device: 0,
                 },
                 observed: state.clone(),
@@ -1504,6 +1509,7 @@ mod tests {
                 prefill_budget: 4,
                 max_context: 64,
                 prefix_cache: false,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1554,6 +1560,7 @@ mod tests {
                 prefill_budget: 4,
                 max_context: 64,
                 prefix_cache: false,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1588,6 +1595,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 2048,
                 prefix_cache: false,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1641,6 +1649,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 2048,
                 prefix_cache: true,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1711,6 +1720,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 2048,
                 prefix_cache: true,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1757,6 +1767,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 2048,
                 prefix_cache: true,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1800,6 +1811,7 @@ mod tests {
                 prefill_budget: 128,
                 max_context: 4096,
                 prefix_cache: true,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1838,6 +1850,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 2048,
                 prefix_cache: false,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1886,6 +1899,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 1025,
                 prefix_cache: false,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -1925,6 +1939,7 @@ mod tests {
                 prefill_budget: 64,
                 max_context: 2048,
                 prefix_cache: false,
+                spec_row_budget: 80,
                 device: 0,
             },
             observed: state.clone(),
@@ -2057,6 +2072,7 @@ mod tests {
             prefill_budget: 8,
             max_context: 64,
             prefix_cache: false,
+            spec_row_budget: 80,
             device: 0,
         };
         let calls = Arc::new(AtomicUsize::new(0));

@@ -43,6 +43,9 @@ struct AscendArgs {
     /// Draft tokens proposed per verify step when a draft model is set.
     #[arg(long, default_value_t = 3)]
     ascend_spec_tokens: usize,
+    /// Cap on total verify rows per speculative step (0 = no cap).
+    #[arg(long, default_value_t = 80)]
+    ascend_spec_row_budget: usize,
 }
 impl ModelLine for AscendQwen3Line {
     fn name(&self) -> &'static str {
@@ -131,6 +134,7 @@ impl ModelLine for AscendQwen3Line {
             chunk_size: args.ascend_chunk_size,
             prefill_budget: args.ascend_prefill_budget,
             prefix_cache: !ctx.shared.no_prefix_cache && draft_path.is_none(),
+            spec_row_budget: args.ascend_spec_row_budget,
         };
         let mut model = Model::load(&ctx.shared.model_path, o)?;
         let draft = match draft_path {
