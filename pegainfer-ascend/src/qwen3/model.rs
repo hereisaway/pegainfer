@@ -43,6 +43,8 @@ pub struct ModelOptions {
     pub prefill_budget: usize,
     /// Reuse cached full-block prompt prefixes across requests.
     pub prefix_cache: bool,
+    /// Cap on total verify rows per speculative step (0 = no cap).
+    pub spec_row_budget: usize,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TokenInput {
@@ -70,6 +72,11 @@ struct Scratch {
     logits: Buffer<bf16>,
     predictions: Buffer<u32>,
 }
+struct Capture {
+    layers: Vec<usize>,
+    buffers: Vec<Buffer<bf16>>,
+    zeros: Buffer<bf16>,
+}
 pub struct Model {
     device: Device,
     config: Config,
@@ -91,6 +98,7 @@ pub struct Model {
     block_size: usize,
     blocks_per_slot: usize,
     block_num: usize,
+    capture: Option<Capture>,
 }
 fn product(values: &[usize]) -> Result<usize> {
     values.iter().try_fold(1usize, |a, &b| {
@@ -123,9 +131,11 @@ fn is_linear(name: &str) -> bool {
 /// ACLNN `[k, n]` weight, writing into `dst` (length `count * block_bytes`).
 /// `n` and `k` are the checkpoint's `[out, in]` dims; the NZ blocks of two
 /// parts can be concatenated when their `k` matches (q/k/v, gate/up).
-fn pack_transposed_nz_blocks_into(
+fn pack_transposed_nz_blocks_strided_into(
     dst: &mut [u8],
     src: &[u8],
+    src_row_elems: usize,
+    src_col0: usize,
     n: usize,
     k: usize,
     nb0: usize,
@@ -153,7 +163,7 @@ fn pack_transposed_nz_blocks_into(
                 let kcols = (k - k0).min(TILE);
                 tile.fill(0);
                 for j in 0..nrows {
-                    let src_off = ((n0 + j) * k + k0) * 2;
+                    let src_off = ((n0 + j) * src_row_elems + src_col0 + k0) * 2;
                     let row = &src[src_off..src_off + kcols * 2];
                     for (kk, elem) in row.chunks_exact(2).enumerate() {
                         tile[kk * TILE + j] = u16::from_le_bytes([elem[0], elem[1]]);
@@ -174,10 +184,12 @@ fn pack_transposed_nz_blocks_into(
 /// Stream a row-major BF16 `[n, k]` weight into `dst` as FRACTAL_NZ, starting
 /// at NZ block `dst_block_off`. Host memory is bounded by a ~16 MiB staging
 /// buffer so multi-GB checkpoints load without cgroup reclaim/swap churn.
-fn upload_packed_nz(
+pub(super) fn upload_packed_nz_strided(
     dst: &Buffer<bf16>,
     dst_block_off: usize,
     src: &[u8],
+    src_row_elems: usize,
+    src_col0: usize,
     n: usize,
     k: usize,
     stage: &mut Vec<u8>,
@@ -199,7 +211,16 @@ fn upload_packed_nz(
     while nb0 < nblocks {
         let count = (nblocks - nb0).min(blocks_per_chunk);
         let bytes = count * block_bytes;
-        pack_transposed_nz_blocks_into(&mut stage[..bytes], src, n, k, nb0, count);
+        pack_transposed_nz_blocks_strided_into(
+            &mut stage[..bytes],
+            src,
+            src_row_elems,
+            src_col0,
+            n,
+            k,
+            nb0,
+            count,
+        );
         let off_bytes = (dst_block_off + nb0) * block_bytes;
         dst.write_bytes_at(off_bytes, &stage[..bytes])?;
         nb0 += count;
@@ -207,7 +228,18 @@ fn upload_packed_nz(
     Ok(())
 }
 
-fn alloc_nz_weight(device: &Device, n: usize, k: usize) -> Result<Buffer<bf16>> {
+pub(super) fn upload_packed_nz(
+    dst: &Buffer<bf16>,
+    dst_block_off: usize,
+    src: &[u8],
+    n: usize,
+    k: usize,
+    stage: &mut Vec<u8>,
+) -> Result<()> {
+    upload_packed_nz_strided(dst, dst_block_off, src, k, 0, n, k, stage)
+}
+
+pub(super) fn alloc_nz_weight(device: &Device, n: usize, k: usize) -> Result<Buffer<bf16>> {
     let nblocks = n.div_ceil(16);
     let kpad = k.div_ceil(16) * 16;
     device.alloc::<bf16>(nblocks * kpad * 16)
@@ -661,10 +693,87 @@ impl Model {
             block_size,
             blocks_per_slot,
             block_num,
+            capture: None,
         })
     }
     pub fn options(&self) -> ModelOptions {
         self.options
+    }
+    pub(crate) fn device_handle(&self) -> Device {
+        self.device.clone()
+    }
+    pub(crate) fn config_ref(&self) -> &Config {
+        &self.config
+    }
+    /// Gather target embedding rows into `out` (`[rows, hidden]`).
+    pub(crate) fn embed_into(
+        &self,
+        ids: &Buffer<u32>,
+        out: &mut Buffer<bf16>,
+        rows: usize,
+    ) -> Result<()> {
+        ops::embedding(
+            &self.device,
+            &self.embedding,
+            ids,
+            out,
+            rows,
+            self.config.hidden_size,
+            self.config.vocab_size,
+        )
+    }
+    /// Project `[rows, hidden]` through the target LM head into logits.
+    pub(crate) fn head_into(
+        &self,
+        x: &Buffer<bf16>,
+        out: &mut Buffer<bf16>,
+        rows: usize,
+    ) -> Result<()> {
+        ops::gemm_nz(
+            &self.device,
+            &self.head,
+            x,
+            out,
+            rows,
+            self.config.decodable_vocab,
+            self.config.hidden_size,
+        )
+    }
+    /// Capture the residual-stream hidden state after the given target layers
+    /// on every forward. Used by the DFlash draft context materialization.
+    pub(crate) fn enable_capture(&mut self, layers: &[usize]) -> Result<()> {
+        ensure!(!layers.is_empty(), "empty capture layer list");
+        ensure!(
+            layers.windows(2).all(|pair| pair[0] < pair[1]),
+            "capture layers must be strictly increasing"
+        );
+        ensure!(
+            layers.iter().all(|&l| l < self.config.num_hidden_layers),
+            "capture layer out of range"
+        );
+        let max_rows = self.options.chunk_size.max(self.options.slots);
+        let mut buffers = Vec::with_capacity(layers.len());
+        for _ in layers {
+            buffers.push(
+                self.device
+                    .alloc::<bf16>(max_rows * self.config.hidden_size)?,
+            );
+        }
+        let zeros = self
+            .device
+            .from_slice(&vec![bf16::ZERO; max_rows * self.config.hidden_size])?;
+        self.capture = Some(Capture {
+            layers: layers.to_vec(),
+            buffers,
+            zeros,
+        });
+        Ok(())
+    }
+    pub(crate) fn captured_layer(&self, idx: usize) -> Result<&Buffer<bf16>> {
+        self.capture
+            .as_ref()
+            .and_then(|c| c.buffers.get(idx))
+            .ok_or_else(|| anyhow::anyhow!("capture layer {idx} not enabled"))
     }
     pub fn vocab_size(&self) -> usize {
         self.config.vocab_size
@@ -735,6 +844,7 @@ impl Model {
         let d = &self.device;
         let rope_table = Arc::clone(&self.rope_cache);
         let mask = &self.mask;
+        let mut capture = self.capture.as_mut();
         let (h, i, q) = (
             c.hidden_size,
             c.intermediate_size,
@@ -784,6 +894,11 @@ impl Model {
                         h,
                         c.rms_norm_eps,
                     )?;
+                    if let Some(cap) = capture.as_deref_mut() {
+                        if let Some(pos) = cap.layers.iter().position(|&l| l == idx - 1) {
+                            ops::add(d, &s.hidden, &cap.zeros, &mut cap.buffers[pos], rows * h)?;
+                        }
+                    }
                 }
                 ops::gemm_nz(d, &layer.qkv, &s.norm, &mut s.qkv, rows, nqkv_dim, h)?;
                 // Gather per-row cos/sin (cos rows then sin rows) from the
@@ -921,6 +1036,15 @@ impl Model {
             h,
             c.rms_norm_eps,
         )?;
+        if let Some(cap) = capture {
+            if let Some(pos) = cap
+                .layers
+                .iter()
+                .position(|&l| l == c.num_hidden_layers - 1)
+            {
+                ops::add(d, &s.hidden, &cap.zeros, &mut cap.buffers[pos], rows * h)?;
+            }
+        }
         ops::embedding(
             d,
             &s.norm,

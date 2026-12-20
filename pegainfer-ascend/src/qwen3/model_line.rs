@@ -11,9 +11,12 @@ use pegainfer_frontend::model_line::CliError;
 use pegainfer_frontend::model_line::LaunchContext;
 use pegainfer_frontend::model_line::ModelLine;
 
+use super::DFlashConfig;
+use super::DFlashDraft;
 use super::Model;
 use super::ModelOptions;
 use super::scheduler::AscendScheduler;
+use super::scheduler::DraftModel;
 use super::scheduler::ExecutorModel;
 pub static MODEL_LINE: AscendQwen3Line = AscendQwen3Line;
 pub struct AscendQwen3Line;
@@ -40,6 +43,9 @@ struct AscendArgs {
     /// Draft tokens proposed per verify step when a draft model is set.
     #[arg(long, default_value_t = 3)]
     ascend_spec_tokens: usize,
+    /// Cap on total verify rows per speculative step (0 = no cap).
+    #[arg(long, default_value_t = 80)]
+    ascend_spec_row_budget: usize,
 }
 impl ModelLine for AscendQwen3Line {
     fn name(&self) -> &'static str {
@@ -85,18 +91,38 @@ impl ModelLine for AscendQwen3Line {
             .ascend_kv_blocks
             .unwrap_or(args.ascend_slots * blocks_per_slot);
         let draft_path = args.ascend_draft_model_path.as_deref();
+        let draft_is_dflash = match draft_path {
+            Some(path) => DFlashConfig::is_dflash_checkpoint(path)?,
+            None => false,
+        };
         if let Some(path) = draft_path {
-            anyhow::ensure!(
-                (1..=8).contains(&args.ascend_spec_tokens),
-                "ascend-spec-tokens must be 1..=8"
-            );
+            if draft_is_dflash {
+                let cfg = DFlashConfig::from_file(path)?;
+                anyhow::ensure!(
+                    (1..=cfg.block_size.saturating_sub(1).max(1))
+                        .contains(&args.ascend_spec_tokens),
+                    "ascend-spec-tokens must be 1..={} for a block-{} DFlash draft",
+                    cfg.block_size.saturating_sub(1),
+                    cfg.block_size
+                );
+            } else {
+                anyhow::ensure!(
+                    (1..=8).contains(&args.ascend_spec_tokens),
+                    "ascend-spec-tokens must be 1..=8"
+                );
+            }
             if !ctx.shared.no_prefix_cache {
                 log::info!(
                     "Ascend speculative decoding disables the prefix cache (draft KV is not cached)"
                 );
             }
             log::info!(
-                "Ascend draft model: {path} (spec_tokens={})",
+                "Ascend draft model: {path} ({} , spec_tokens={})",
+                if draft_is_dflash {
+                    "DFlash block drafter"
+                } else {
+                    "autoregressive Qwen3 drafter"
+                },
                 args.ascend_spec_tokens
             );
         }
@@ -108,9 +134,15 @@ impl ModelLine for AscendQwen3Line {
             chunk_size: args.ascend_chunk_size,
             prefill_budget: args.ascend_prefill_budget,
             prefix_cache: !ctx.shared.no_prefix_cache && draft_path.is_none(),
+            spec_row_budget: args.ascend_spec_row_budget,
         };
-        let model = Model::load(&ctx.shared.model_path, o)?;
+        let mut model = Model::load(&ctx.shared.model_path, o)?;
         let draft = match draft_path {
+            Some(path) if draft_is_dflash => {
+                let d = DFlashDraft::load(&model, path, o)?;
+                model.enable_capture(&d.config().target_layer_ids)?;
+                Some(DraftModel::DFlash(d))
+            }
             Some(path) => {
                 let d = Model::load(path, o)?;
                 anyhow::ensure!(
@@ -119,7 +151,7 @@ impl ModelLine for AscendQwen3Line {
                     d.vocab_size(),
                     model.vocab_size()
                 );
-                Some(d)
+                Some(DraftModel::Auto(d))
             }
             None => None,
         };

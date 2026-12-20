@@ -126,6 +126,7 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
             chunk_size: 128,
             prefill_budget: 128,
             prefix_cache: false,
+            spec_row_budget: 80,
         },
     )?;
     let mut stats = Stats::default();
